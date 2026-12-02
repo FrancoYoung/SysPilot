@@ -13,18 +13,31 @@ class Diagnosis(TypedDict, total=False):
 def decide(state: Diagnosis) -> Diagnosis:
     workers = state["workers"]
     evidence = state["evidence"]
+    if not workers:
+        return {"decision": "NO_OP", "reason": "当前没有运行中的后台工作进程。", "targets": []}
+
     if state["goal"] == "background":
-        targets = [worker for worker in workers if worker["priority"] != worker["original_priority"]]
+        targets = [
+            worker for worker in workers
+            if worker["priority"] in ("Idle", "Below Normal")
+            and worker["original_priority"] in ("Normal", "Above Normal")
+        ]
         if targets:
             return {
                 "decision": "RESTORE_BACKGROUND",
-                "reason": "检测到优先级与启动时记录不同的后台工作进程。",
+                "reason": "将先前被下调的后台进程恢复到启动时的优先级。",
                 "targets": [dict(worker, suggested_priority=worker["original_priority"]) for worker in targets],
             }
-        return {"decision": "NO_OP", "reason": "后台工作进程已处于原始优先级。", "targets": []}
-
-    if not workers:
-        return {"decision": "NO_OP", "reason": "当前没有运行中的后台工作进程。", "targets": []}
+        if not evidence.get("background_tasks_per_second"):
+            return {"decision": "INSUFFICIENT_DATA", "reason": "需要一段有效的后台吞吐量采样。", "targets": []}
+        targets = [dict(worker, suggested_priority="Above Normal") for worker in workers if worker["priority"] == "Normal"]
+        if targets:
+            return {
+                "decision": "UPGRADE_BACKGROUND",
+                "reason": "让后台任务获得更多调度机会，前台响应可能变慢。",
+                "targets": targets,
+            }
+        return {"decision": "NO_OP", "reason": "当前没有普通优先级的后台工作进程。", "targets": []}
     baseline = evidence["baseline_p95_ms"]
     current = evidence["foreground_p95_ms"]
     if not baseline or current is None:

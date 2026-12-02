@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,8 @@ from pydantic import BaseModel, Field
 from diagnosis import preview
 
 WINDOW_SECONDS = 5
+WORKER_START_TIMEOUT = 5
+CPU_SAMPLE_MIN_SECONDS = 0.5
 MINIMUM_INCREASE = 0.20
 WORKLOAD = Path(__file__).with_name("workload.py")
 PRIORITIES = {32: "Normal", 16384: "Below Normal", 64: "Idle", 32768: "Above Normal", 128: "High", 256: "Realtime"}
@@ -29,30 +32,45 @@ class Worker:
         command = [sys.executable, str(WORKLOAD), role, str(core)]
         if headless:
             command.append("--headless")
-        self.child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        try:
-            self.process = psutil.Process(self.child.pid)
-            self.created_at = self.process.create_time()
-            self.name = self.process.name()
-            self.original_priority = self.read_priority()
-            self.process.cpu_percent()
-        except Exception:
-            self.stop()
-            self.child.stdout.close()
-            raise
         self.role = role
         self.core = core
         self.samples = deque(maxlen=600)
         self.lock = Lock()
-        self.reader = Thread(target=self.read_samples, daemon=True)
+        self.process = None
+        self.child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        ready = Future()
+        self.reader = Thread(target=self.read_samples, args=(ready,), daemon=True)
         self.reader.start()
+        try:
+            # Windows virtual environments can start Python through a separate launcher.
+            startup = ready.result(timeout=WORKER_START_TIMEOUT)
+            if not startup:
+                raise RuntimeError("负载进程在就绪前退出。")
+            process = psutil.Process(json.loads(startup)["pid"])
+            if process.pid != self.child.pid and process.ppid() != self.child.pid:
+                raise RuntimeError("负载进程的 PID 与启动器不匹配。")
+            self.process = process
+            self.created_at = self.process.create_time()
+            self.name = self.process.name()
+            self.original_priority = self.read_priority()
+            self.process.cpu_percent()
+            self.cpu_sampled_at = time.monotonic()
+            self.cpu_percent = None
+        except Exception:
+            self.stop()
+            raise
 
     def read_priority(self):
         value = self.process.nice()
         return PRIORITIES.get(value, str(value))
 
-    def read_samples(self):
+    def read_samples(self, ready):
         with self.child.stdout as stream:
+            try:
+                ready.set_result(stream.readline())
+            except (OSError, ValueError) as error:
+                ready.set_exception(error)
+                return
             for line in stream:
                 sample = json.loads(line)
                 with self.lock:
@@ -63,19 +81,23 @@ class Worker:
             return [sample for sample in self.samples if sample["time"] >= start]
 
     def status(self):
-        running = self.child.poll() is None
+        running = self.process.is_running()
         priority = cpu_percent = None
         if running:
             try:
                 priority = self.read_priority()
-                cpu_percent = self.process.cpu_percent()
+                now = time.monotonic()
+                if now - self.cpu_sampled_at >= CPU_SAMPLE_MIN_SECONDS:
+                    self.cpu_percent = self.process.cpu_percent()
+                    self.cpu_sampled_at = now
+                cpu_percent = self.cpu_percent
             except psutil.NoSuchProcess:
                 running = False
             except psutil.AccessDenied:
                 pass
         return {
             "role": self.role,
-            "pid": self.child.pid,
+            "pid": self.process.pid,
             "name": self.name,
             "created_at": self.created_at,
             "core": self.core,
@@ -86,15 +108,20 @@ class Worker:
         }
 
     def stop(self):
-        if self.child.poll() is None:
-            self.child.terminate()
+        if self.process is not None and self.process.pid != self.child.pid:
             try:
+                self.process.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        if self.child.poll() is None:
+            try:
+                if self.process is None or self.process.pid == self.child.pid:
+                    self.child.terminate()
                 self.child.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
-        if hasattr(self, "reader"):
-            self.reader.join(timeout=1)
+        self.reader.join(timeout=1)
 
 
 class Experiment:
@@ -103,9 +130,14 @@ class Experiment:
         self.core = core
         self.foreground = Worker("foreground", core, headless)
         self.background = []
-        self.phase = "idle"
-        self.phase_started = time.monotonic()
+        self.set_phase("idle")
         self.baseline = None
+        self.released_pressure = None
+
+    def set_phase(self, phase):
+        self.phase = phase
+        self.phase_started = time.monotonic()
+        self.phase_started_at = datetime.now(timezone.utc).isoformat()
 
     def apply_pressure(self, count):
         workers = []
@@ -117,8 +149,15 @@ class Experiment:
                 worker.stop()
             raise
         self.background = workers
-        self.phase = "pressure"
-        self.phase_started = time.monotonic()
+        self.set_phase("pressure")
+
+    def release_pressure(self):
+        pressure = self.snapshot()["comparison"]["pressure"]
+        for worker in self.background:
+            worker.stop()
+        self.background.clear()
+        self.released_pressure = pressure
+        self.set_phase("recovery")
 
     def stop(self):
         for worker in [*self.background, self.foreground]:
@@ -131,7 +170,10 @@ class Experiment:
         ready = now - self.phase_started >= WINDOW_SECONDS
         workers = [self.foreground, *self.background]
         processes = [worker.status() for worker in workers]
-        latencies = sorted(sample["latency_ms"] for sample in self.foreground.samples_since(start))
+        latencies = sorted(
+            sample["latency_ms"] for sample in self.foreground.samples_since(start)
+            if sample["submitted_at"] >= self.phase_started and sample["time"] <= now
+        )
         p95 = None
         if ready and latencies and processes[0]["running"]:
             p95 = round(latencies[math.ceil(len(latencies) * 0.95) - 1], 2)
@@ -141,18 +183,31 @@ class Experiment:
             for sample in worker.samples_since(start)
             for finished in sample["completions"]
         )
+        foreground_rate = round(len(latencies) / WINDOW_SECONDS, 2) if p95 is not None else None
+        background_rate = round(completed / WINDOW_SECONDS, 2) if ready else None
+        metrics = {
+            "foreground_p95_ms": p95,
+            "foreground_tasks_per_second": foreground_rate,
+            "background_tasks_per_second": background_rate,
+        }
+        measurement = metrics if p95 is not None else None
         return {
             "id": self.id,
             "observed_at": observed_at.isoformat(),
+            "phase_started_at": self.phase_started_at,
             "window_started_at": (observed_at - timedelta(seconds=now - start)).isoformat(),
             "phase": self.phase,
             "core": self.core,
             "window_seconds": WINDOW_SECONDS,
             "window_ready": ready,
             "foreground_samples": len(latencies),
-            "foreground_p95_ms": p95,
-            "background_tasks_per_second": round(completed / WINDOW_SECONDS, 2) if ready else None,
-            "baseline_p95_ms": self.baseline,
+            **metrics,
+            "baseline_p95_ms": self.baseline["foreground_p95_ms"] if self.baseline else None,
+            "comparison": {
+                "baseline": self.baseline,
+                "pressure": measurement if self.phase == "pressure" else self.released_pressure,
+                "recovery": measurement if self.phase == "recovery" else None,
+            },
             "system_cpu_percent": psutil.cpu_percent(),
             "system_memory_percent": psutil.virtual_memory().percent,
             "processes": processes,
@@ -225,8 +280,13 @@ def record_baseline():
         snapshot = current.snapshot()
         if current.phase != "idle" or snapshot["foreground_p95_ms"] is None:
             raise HTTPException(409, "请等待无压力采样窗口完成后记录基线。")
-        current.baseline = snapshot["foreground_p95_ms"]
-        return dict(snapshot, baseline_p95_ms=current.baseline)
+        current.baseline = {
+            metric: snapshot[metric] for metric in (
+                "foreground_p95_ms", "foreground_tasks_per_second", "background_tasks_per_second",
+            )
+        }
+        snapshot["comparison"]["baseline"] = current.baseline
+        return dict(snapshot, baseline_p95_ms=current.baseline["foreground_p95_ms"])
 
 
 @app.post("/api/experiment/pressure")
@@ -236,6 +296,17 @@ def start_pressure(request: PressureRequest):
         if current.phase != "idle" or current.baseline is None:
             raise HTTPException(409, "请先记录无压力基线，每轮实验只启动一次后台压力。")
         current.apply_pressure(request.workers)
+        return current.snapshot()
+
+
+@app.post("/api/experiment/release")
+def release_pressure():
+    with state_lock:
+        current = active_experiment()
+        if current.phase == "idle":
+            raise HTTPException(409, "请先启动后台压力。")
+        if current.phase == "pressure":
+            current.release_pressure()
         return current.snapshot()
 
 

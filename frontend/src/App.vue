@@ -3,18 +3,20 @@ import { LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from 'echarts/components'
 import { init, use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 
 use([LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer])
 
 const experiment = ref(null)
-const proposal = ref(null)
-const goal = ref('foreground')
-const busy = ref(false)
+const lastPreview = ref(null)
+const summary = ref(null)
+const pressureWorkers = ref(6)
+const busy = ref('')
 const error = ref('')
+const previewError = ref('')
 const connected = ref(false)
 const timeline = ref(null)
-const targets = computed(() => new Map(proposal.value?.targets.map(row => [row.pid, row]) ?? []))
+const workflowTitle = ref(null)
 const history = []
 let chart
 let timer
@@ -24,9 +26,79 @@ let revision = 0
 
 const decisions = {
   DOWNGRADE_BACKGROUND: '建议降低后台优先级',
+  UPGRADE_BACKGROUND: '建议提高后台优先级',
   RESTORE_BACKGROUND: '建议恢复后台优先级',
   NO_OP: '保持现状',
   INSUFFICIENT_DATA: '采样不足',
+}
+const goals = { foreground: '前台优先', background: '后台优先' }
+const priorityLabels = { Idle: '空闲', 'Below Normal': '低于普通', Normal: '普通', 'Above Normal': '高于普通' }
+const pending = {
+  start: '正在启动实验…', baseline: '正在记录基线…', pressure: '正在启动后台压力…',
+  release: '正在解除后台压力…', preview: '正在生成建议…', stop: '正在停止负载…',
+}
+const comparisonStages = { baseline: '无压力基线', pressure: '后台施压', recovery: '解除压力后' }
+const phaseMarkers = { pressure: '开始施压', recovery: '解除压力' }
+
+const proposal = computed(() => {
+  const result = lastPreview.value
+  return result && result.evidence.phase === experiment.value?.phase ? result : null
+})
+const targets = computed(() => new Map(proposal.value?.targets.map(row => [row.pid, row]) ?? []))
+const priorityChanges = computed(() => {
+  const changes = proposal.value?.targets.map(({ priority, suggested_priority }) =>
+    `${priorityLabels[priority] ?? priority} → ${priorityLabels[suggested_priority] ?? suggested_priority}`,
+  ) ?? []
+  return [...new Set(changes)].join('、')
+})
+const comparison = computed(() => experiment.value?.comparison ?? summary.value?.comparison)
+const foregroundExited = computed(() => experiment.value?.processes.some(row => row.role === 'foreground' && !row.running))
+const sampling = computed(() => experiment.value && !experiment.value.window_ready && !foregroundExited.value)
+const sampledSeconds = computed(() => {
+  const { observed_at, window_started_at, window_seconds } = experiment.value
+  const seconds = (Date.parse(observed_at) - Date.parse(window_started_at)) / 1000
+  return Math.max(0, Math.min(window_seconds, Math.floor(seconds)))
+})
+
+const stage = computed(() => {
+  const round = experiment.value
+  if (!round) return summary.value ? '本轮实验已结束' : '开始一次 CPU 争用实验'
+  if (foregroundExited.value) return '前台负载已退出'
+  if (round.phase === 'idle') {
+    if (round.baseline_p95_ms != null) return '无压力基线已记录'
+    return round.foreground_p95_ms == null ? '正在采集无压力数据' : '可以记录无压力基线'
+  }
+  if (round.phase === 'recovery') return round.foreground_p95_ms == null ? '正在采集恢复数据' : '三阶段对照已完成'
+  return round.foreground_p95_ms == null ? '正在采集施压数据' : '后台施压中'
+})
+
+const stageHint = computed(() => {
+  const round = experiment.value
+  if (!connected.value) return '等待实验服务连接。请确认 start.cmd 启动窗口仍在运行。'
+  if (!round) return summary.value
+    ? '负载已停止。当前页面可回看本轮结果。'
+    : '看板会打开置顶的小球动画。记录基线、加入后台负载，再解除压力，观察同一个小球的速度变化。'
+  if (foregroundExited.value) return '请结束本轮实验，再启动新一轮。'
+  if (round.phase === 'idle' && round.baseline_p95_ms != null) return '选择强度，观察小球在争用下是否变慢。'
+  if (sampling.value && round.phase === 'pressure') return '采样完成后可预览策略。'
+  if (sampling.value && round.phase === 'recovery') return '后台负载已停止。观察同一个小球是否恢复，再等待本阶段数据。'
+  if (sampling.value) return '采样完成后会解锁下一步。'
+  if (round.foreground_p95_ms == null) return '采样窗口已就绪，正在等待有效的前台样本。'
+  if (round.phase === 'idle') return '记录此时的前台延迟，作为施压前的对照。'
+  if (round.phase === 'recovery') return '对比三个阶段的延迟和完成速率，结束后仍可查看本轮结果。'
+  return round.comparison
+    ? '在下方比较策略，或解除压力观察恢复。'
+    : '重启 SysPilot 后可在同一轮实验中对比解除压力后的表现。'
+})
+
+function formatMetric(value, unit, empty = '未采集') {
+  return value == null ? empty : `${value} ${unit}`
+}
+
+function formatChange({ baseline_p95_ms: baseline, foreground_p95_ms: current }) {
+  if (!baseline || current == null) return '—'
+  const percent = Math.round((current / baseline - 1) * 1000) / 10
+  return `${percent > 0 ? '+' : ''}${percent}%`
 }
 
 async function request(path, body) {
@@ -34,28 +106,52 @@ async function request(path, body) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   })
   if (response.status === 204) return null
-  const data = await response.json()
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `请求失败（${response.status}）`)
-  return data
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new Error(typeof data?.detail === 'string' ? data.detail : `请求失败（${response.status}）`)
+  }
+  return response.json()
 }
 
 function update(snapshot) {
-  if (snapshot?.id !== experiment.value?.id) {
+  const previous = experiment.value
+  if (!snapshot && previous) {
+    summary.value = {
+      comparison: {
+        baseline: previous.comparison?.baseline ?? { foreground_p95_ms: previous.baseline_p95_ms },
+        pressure: previous.comparison?.pressure ?? history.findLast(point => point.phase === 'pressure' && point.foreground_p95_ms != null),
+        recovery: previous.comparison?.recovery ?? history.findLast(point => point.phase === 'recovery' && point.foreground_p95_ms != null),
+      },
+      preview: lastPreview.value,
+    }
+    lastPreview.value = null
+  } else if (snapshot && snapshot.id !== previous?.id) {
     history.length = 0
-    proposal.value = null
+    summary.value = null
+    lastPreview.value = null
+    previewError.value = ''
+  } else if (snapshot && (snapshot.phase === 'pressure' && previous.phase === 'idle' || snapshot.baseline_p95_ms !== previous.baseline_p95_ms)) {
+    lastPreview.value = null
   }
+  if (!snapshot && !previous) return
   if (snapshot && !history.some(point => point.observed_at === snapshot.observed_at)) {
-    history.push({ ...snapshot, pressureStarted: experiment.value?.phase === 'idle' && snapshot.phase === 'pressure' })
+    history.push({ ...snapshot, phaseChanged: snapshot.phase !== previous?.phase })
     if (history.length > 120) history.shift()
   }
   experiment.value = snapshot
+  updateChart()
+}
+
+function updateChart() {
   chart?.setOption({
     series: [
       {
         data: history.map(point => [point.observed_at, point.foreground_p95_ms]),
         markLine: {
-          symbol: 'none', label: { formatter: '开始施压' },
-          data: history.filter(point => point.pressureStarted).map(point => ({ xAxis: point.observed_at })),
+          symbol: 'none', label: { formatter: '{b}' },
+          data: history.filter(point => point.phaseChanged && phaseMarkers[point.phase]).map(point => ({
+            name: phaseMarkers[point.phase], xAxis: point.phase_started_at ?? point.observed_at,
+          })),
         },
       },
       { data: history.map(point => [point.observed_at, point.background_tasks_per_second]) },
@@ -81,22 +177,32 @@ async function poll() {
 
 async function action(name, body = {}) {
   revision += 1
-  busy.value = true
-  error.value = ''
-  proposal.value = null
+  busy.value = name
+  const actionError = name === 'preview' ? previewError : error
+  actionError.value = ''
   try {
     const result = await request(`/${name}`, body)
-    if (name === 'preview') proposal.value = result
-    else update(result)
     connected.value = true
+    if (name === 'preview') {
+      if (result.evidence.id === experiment.value?.id) lastPreview.value = { ...result, goal: body.goal }
+    } else {
+      update(result)
+      await nextTick()
+      workflowTitle.value?.focus({ preventScroll: true })
+    }
   } catch (cause) {
-    error.value = cause.message
+    actionError.value = cause instanceof TypeError ? '无法连接实验服务，请稍后重试。' : cause.message
   } finally {
-    busy.value = false
+    busy.value = ''
   }
 }
 
-onMounted(() => {
+function resizeChart() {
+  if (!timeline.value.clientWidth) return
+  if (chart) {
+    chart.resize()
+    return
+  }
   chart = init(timeline.value)
   chart.setOption({
     color: ['#087d69', '#435bd0'],
@@ -107,10 +213,14 @@ onMounted(() => {
     yAxis: [{ type: 'value', name: '毫秒' }, { type: 'value', name: '任务/秒' }],
     series: [
       { name: '前台 P95 延迟', type: 'line', yAxisIndex: 0, showSymbol: false },
-      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: false },
+      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: false, lineStyle: { type: 'dashed' } },
     ],
   })
-  observer = new ResizeObserver(() => chart.resize())
+  updateChart()
+}
+
+onMounted(() => {
+  observer = new ResizeObserver(resizeChart)
   observer.observe(timeline.value)
   poll()
   timer = setInterval(poll, 1000)
@@ -133,42 +243,103 @@ onUnmounted(() => {
       <span class="status" :class="{ online: connected }">{{ connected ? '实验服务已连接' : '实验服务未连接' }}</span>
     </header>
 
-    <section class="controls" aria-label="实验控制">
-      <button v-if="!experiment" :disabled="busy || !connected" @click="action('start')">启动实验</button>
-      <template v-else>
-        <button :disabled="busy || experiment.phase !== 'idle' || experiment.foreground_p95_ms == null"
-          @click="action('baseline')">记录无压力基线</button>
-        <button :disabled="busy || experiment.phase !== 'idle' || experiment.baseline_p95_ms == null"
-          @click="action('pressure', { workers: 3 })">启动后台压力</button>
-        <label>目标
-          <select v-model="goal" :disabled="busy" @change="proposal = null">
-            <option value="foreground">前台优先</option>
-            <option value="background">后台优先</option>
-          </select>
-        </label>
-        <button :disabled="busy" @click="action('preview', { goal })">预览建议</button>
-        <button class="secondary" :disabled="busy" @click="action('stop')">结束实验</button>
-      </template>
+    <section class="panel workflow" aria-labelledby="workflow-title">
+      <h2 id="workflow-title" ref="workflowTitle" tabindex="-1" aria-live="polite">{{ stage }}</h2>
+      <p>{{ stageHint }}</p>
+      <div v-if="sampling" class="sampling">
+        <progress :value="sampledSeconds" :max="experiment.window_seconds" aria-label="当前阶段采样进度"></progress>
+        <span>{{ sampledSeconds }} / {{ experiment.window_seconds }} 秒</span>
+      </div>
+      <div class="controls">
+        <button v-if="!experiment" :disabled="busy || !connected" @click="action('start')">
+          {{ summary ? '开始新一轮' : '启动实验' }}
+        </button>
+        <template v-else>
+          <template v-if="!foregroundExited">
+            <template v-if="experiment.phase === 'idle'">
+              <label v-if="experiment.baseline_p95_ms != null">压力强度
+                <select v-model="pressureWorkers" :disabled="busy || !connected">
+                  <option :value="6">增强（6 个进程）</option>
+                  <option :value="3">标准（3 个进程）</option>
+                </select>
+              </label>
+              <button v-if="experiment.baseline_p95_ms != null" :disabled="busy || !connected"
+                @click="action('pressure', { workers: pressureWorkers })">开始施压</button>
+              <button :class="{ quiet: experiment.baseline_p95_ms != null }"
+                :disabled="busy || !connected || experiment.foreground_p95_ms == null" @click="action('baseline')">
+                {{ experiment.baseline_p95_ms == null ? '记录基线' : '重采基线' }}
+              </button>
+            </template>
+            <button v-if="experiment.phase === 'pressure' && experiment.comparison" :disabled="busy || !connected"
+              @click="action('release')">解除压力</button>
+          </template>
+          <button :class="{ quiet: !foregroundExited && (experiment.phase !== 'recovery' || experiment.foreground_p95_ms == null) }"
+            :disabled="busy || !connected" @click="action('stop')">结束实验</button>
+        </template>
+      </div>
+      <p v-if="busy && busy !== 'preview'" role="status">{{ pending[busy] }}</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
     </section>
 
-    <section class="panel" aria-labelledby="metrics-title">
-      <h2 id="metrics-title">实验指标</h2>
-      <div v-if="experiment" class="metrics">
-        <div><span>当前阶段</span><strong>{{ experiment.phase === 'idle' ? '无压力' : '后台施压' }}</strong></div>
-        <div><span>前台 P95</span><strong>{{ experiment.foreground_p95_ms ?? '暂无样本' }}<small v-if="experiment.foreground_p95_ms != null"> ms</small></strong></div>
-        <div><span>后台吞吐量</span><strong>{{ experiment.background_tasks_per_second ?? '采样中' }}<small v-if="experiment.background_tasks_per_second != null"> 任务/秒</small></strong></div>
-        <div><span>无压力 P95 基线</span><strong>{{ experiment.baseline_p95_ms ?? '尚未记录' }}<small v-if="experiment.baseline_p95_ms != null"> ms</small></strong></div>
-      </div>
-      <div ref="timeline" class="timeline" aria-label="前台 P95 延迟与后台吞吐量时间线"></div>
+    <section v-show="experiment || summary" class="panel" aria-labelledby="metrics-title">
+      <h2 id="metrics-title">{{ summary ? '本轮结果' : '实验指标' }}</h2>
+      <dl v-if="experiment" class="metrics">
+        <div><dt>前台 P95</dt><dd>{{ formatMetric(experiment.foreground_p95_ms, 'ms', '暂无样本') }}</dd></div>
+        <div><dt>前台完成速率</dt><dd>{{ formatMetric(experiment.foreground_tasks_per_second, '任务/秒', '暂无样本') }}</dd></div>
+        <div><dt>后台吞吐量</dt><dd>{{ formatMetric(experiment.background_tasks_per_second, '任务/秒', '采样中') }}</dd></div>
+        <div><dt>相对基线变化</dt><dd>{{ formatChange(experiment) }}</dd></div>
+      </dl>
+      <section v-if="experiment?.phase === 'pressure' && !foregroundExited" class="strategy" aria-labelledby="strategy-title">
+        <div class="strategy-header">
+          <h3 id="strategy-title">策略预览</h3>
+          <span class="note">仅生成建议</span>
+        </div>
+        <div class="strategy-options" role="group" aria-labelledby="strategy-title">
+          <button v-for="(label, goal) in goals" :key="goal" class="secondary"
+            :aria-pressed="proposal?.goal === goal" :disabled="busy || !connected || experiment.foreground_p95_ms == null"
+            @click="action('preview', { goal })">{{ label }}</button>
+        </div>
+        <p v-if="previewError" role="alert" class="error">{{ previewError }}</p>
+        <div role="status" aria-atomic="true" class="strategy-result">
+          <p v-if="busy === 'preview'" class="note">{{ pending.preview }}</p>
+          <template v-else-if="proposal">
+            <p class="strategy-decision"><strong>{{ decisions[proposal.decision] }}</strong></p>
+            <p v-if="priorityChanges">{{ proposal.targets.length }} 个后台进程 · {{ priorityChanges }}</p>
+            <p class="note">{{ proposal.reason }}</p>
+            <p v-if="proposal.goal === 'foreground' && proposal.evidence.foreground_p95_ms != null && proposal.evidence.baseline_p95_ms"
+              class="note">前台 P95 {{ formatChange(proposal.evidence) }}（阈值 {{ proposal.evidence.minimum_increase * 100 }}%）</p>
+          </template>
+        </div>
+      </section>
+      <section v-if="comparison" class="comparison" aria-labelledby="comparison-title">
+        <h3 id="comparison-title">三阶段对照</h3>
+        <div class="table-scroll">
+          <table aria-labelledby="comparison-title">
+            <thead>
+              <tr><th>阶段</th><th>前台 P95</th><th>前台完成速率</th><th>后台吞吐量</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(label, key) in comparisonStages" :key="key">
+                <th scope="row">{{ label }}</th>
+                <td>{{ formatMetric(comparison[key]?.foreground_p95_ms, 'ms', '—') }}</td>
+                <td>{{ formatMetric(comparison[key]?.foreground_tasks_per_second, '任务/秒', '—') }}</td>
+                <td>{{ formatMetric(comparison[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <p v-if="summary?.preview" class="summary-preview">
+        最近预览（{{ goals[summary.preview.goal] }}） · {{ decisions[summary.preview.decision] }}。{{ summary.preview.reason }}
+      </p>
+      <p v-if="experiment && experiment.foreground_p95_ms != null" class="note">
+        近 {{ experiment.window_seconds }} 秒采集到 {{ experiment.foreground_samples }} 个前台样本。P95 表示约 95% 的任务在该耗时以内完成。
+      </p>
+      <div ref="timeline" class="timeline" role="img" aria-label="前台 P95 延迟与后台吞吐量时间线，当前数值及基线对比见上方指标。"></div>
     </section>
 
     <section v-if="experiment" class="panel" aria-labelledby="process-title">
       <h2 id="process-title">实验进程</h2>
-      <p v-if="proposal" role="status">
-        <strong>影子预览 · {{ decisions[proposal.decision] }}</strong> {{ proposal.reason }}
-        {{ proposal.engine === 'langgraph' ? '（LangGraph）' : '（规则诊断）' }}
-      </p>
       <div class="table-scroll">
         <table>
           <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>CPU</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
@@ -193,29 +364,50 @@ onUnmounted(() => {
 <style>
 :root { font-family: system-ui, 'Microsoft YaHei', sans-serif; color: #192433; background: #f1f5f5; }
 body { margin: 0; }
-main { width: min(1120px, calc(100% - 40px)); margin: 44px auto; }
-header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; }
+main { width: min(1120px, calc(100% - 40px)); margin: 36px auto; }
+header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
 h1 { margin: 0; font-size: clamp(1.65rem, 4vw, 2.35rem); }
 h2 { margin: 0 0 14px; font-size: 1.15rem; }
+h3 { margin: 0; font-size: 1.05rem; }
 p { color: #4b596b; margin: 8px 0; }
 .status { border-radius: 18px; padding: 7px 12px; background: #eceff2; color: #4b596b; }
 .status.online { background: #d9f4eb; color: #075f51; }
-.controls { margin: 24px 0 16px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-button, select { font: inherit; padding: 9px 12px; border: 1px solid #cbd5df; border-radius: 7px; }
+.workflow h2 { margin-bottom: 6px; }
+.controls { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.controls label { display: flex; align-items: center; gap: 6px; }
+button, select { font: inherit; min-height: 40px; padding: 8px 12px; border: 1px solid #cbd5df; border-radius: 7px; }
 button { background: #087565; color: white; border-color: #087565; cursor: pointer; }
 button.secondary, select { background: #fff; color: #253244; border-color: #cbd5df; }
-button:disabled { opacity: .48; cursor: default; }
-.error { width: 100%; color: #a91b38; }
+button.quiet:enabled { background: transparent; border-color: transparent; color: #4b596b; text-decoration: underline; text-underline-offset: 3px; }
+button:disabled, select:disabled { background: #edf1f2; color: #4b596b; border-color: #dce5e7; cursor: default; }
+:focus-visible { outline: 2px solid #435bd0; outline-offset: 3px; }
+.sampling { display: flex; align-items: center; gap: 10px; margin-top: 12px; color: #4b596b; font-variant-numeric: tabular-nums; }
+.sampling progress { width: min(14rem, 60%); accent-color: #087565; }
+.error { color: #a91b38; }
 .panel { margin-bottom: 16px; padding: 20px; border: 1px solid #dce5e7; border-radius: 12px; background: white; }
-.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 10px; margin: 0; }
 .metrics div { display: grid; gap: 6px; padding: 13px; border-radius: 8px; background: #f3f7f7; }
-.metrics span, .note { font-size: .87rem; color: #4b596b; }
-.metrics strong { font-size: 1.15rem; }
-small { font-size: .75em; }
+.metrics dt, .note { font-size: .87rem; color: #4b596b; }
+.metrics dd { margin: 0; font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.comparison { margin-top: 16px; }
+.comparison tbody th { font-weight: 600; }
+.comparison td { font-variant-numeric: tabular-nums; }
+.strategy { margin-top: 14px; padding: 14px; border: 1px solid #dce5e7; border-radius: 8px; background: #f7faf9; }
+.strategy-header { display: flex; align-items: baseline; gap: 10px; }
+.strategy-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.strategy-options button[aria-pressed='true']:enabled { border-color: #087565; background: #d9f4eb; color: #075f51; }
+.strategy-result p { margin-bottom: 0; }
+.strategy-decision strong { color: #192433; }
+.summary-preview { margin-top: 12px; }
 .timeline { height: 315px; margin-top: 12px; }
 .table-scroll { overflow: auto; }
 table { width: 100%; border-collapse: collapse; white-space: nowrap; }
 th, td { text-align: left; padding: 9px; border-bottom: 1px solid #e5ebec; }
 th { color: #435266; font-size: .85rem; }
 .target { background: #e5f7ee; }
+@media (max-width: 560px) {
+  main { width: calc(100% - 24px); margin: 20px auto; }
+  .panel { padding: 14px; }
+  .timeline { height: 260px; }
+}
 </style>

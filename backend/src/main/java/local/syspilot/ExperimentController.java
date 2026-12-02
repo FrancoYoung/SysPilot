@@ -38,7 +38,7 @@ class ExperimentController {
         return forward(HttpMethod.GET, "/api/experiment", null);
     }
 
-    @PostMapping("/experiment/{action:start|baseline|pressure|preview|stop}")
+    @PostMapping("/experiment/{action:start|baseline|pressure|release|preview|stop}")
     ResponseEntity<?> action(@PathVariable String action, @RequestBody(required = false) String body) {
         return forward(HttpMethod.POST, "/api/experiment/" + action, body == null ? "{}" : body);
     }

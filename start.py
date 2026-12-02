@@ -92,7 +92,10 @@ def prepare_frontend():
     source_lock = FRONTEND_DIR / "package-lock.json"
     if not vite.is_file() or not installed_lock.is_file() or installed_lock.stat().st_mtime < source_lock.stat().st_mtime:
         print("正在安装前端依赖……", flush=True)
-        run([require_tool("npm.cmd", "npm"), "ci", "--no-audit", "--no-fund"], FRONTEND_DIR)
+        run([
+            require_tool("npm.cmd", "npm"), "ci", "--no-audit", "--no-fund",
+            "--cache", RUN_DIR / "npm-cache",
+        ], FRONTEND_DIR)
     return vite
 
 
