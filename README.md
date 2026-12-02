@@ -42,16 +42,37 @@ npm.cmd run dev
 
 打开 [SysPilot 看板](http://127.0.0.1:5173)。三个服务均监听本机回环地址，浏览器接口请求经 Vite 转发到 `18080`，再由 Spring Boot 转发到 `8000`。
 
-## 高压实验
+## 调度分析
 
-1. 点击「启动实验」。置顶小球随前台任务完成而移动，定时任务每秒触发一次，截止时间为 120 ms。
-2. 基线采样完成后点击「开始施压」。看板记录基线并启动后台进程，默认高压为 6 个，可在「压力设置」选标准的 3 个。三类任务争用同一逻辑核心。
-3. 施压采样完成后点击「调用 Agent」，查看分析时的前台 P95、后台吞吐量、定时任务超时次数和策略建议。首次按前台优先分析，可在结果卡切换到后台优先。
-4. 点击「解除压力」可以观察恢复，或直接「结束实验」停止本轮负载。结束后看板保留已采集的阶段数据和最近一次建议。
+首页输入一句话说明目标，例如「保存必须准时，界面尽量流畅」。点击「分析意图」查看 Agent 对目标和约束的理解。也可以直接在系统观察模式下使用 CPU、内存与核心负载的汇总指标获取建议。
 
-前台优先在前台 P95 升幅达到 20% 时建议降低普通后台进程的优先级。后台优先建议恢复曾被下调的后台进程，或将普通后台进程提到高于普通。调用 Agent 仅生成策略预览，便于在持续施压时比较建议。
+1. 点「启动模拟」打开前台动画和定时任务。定时任务每秒触发一次，截止时间为 120 ms。
+2. 无压力时也可以分析意图。需要对照高压时，在基线采样完成后点「开始施压」。默认启动 6 个后台批处理进程。
+3. 确认 Agent 理解正确后，点「试跑策略」。系统保持现有负载，仅临时调整本轮进程。采样结束时再次读回优先级，恢复设置后，用前后指标核验目标是否达成。详细测量可在报告中展开。
+4. 点击「解除压力」观察恢复，或直接「结束实验」。
+
+## DeepSeek 配置
+
+复制 `.env.example` 为项目根目录的 `.env`，填写 `DEEPSEEK_API_KEY`。默认模型为 `deepseek-flash`。每次调用读取当前配置。缺少密钥或 API 出错时，看板会说明原因，并标明使用的是本地规则。
+
+后端向 `POST https://api.deepseek.com/chat/completions` 发送 `Authorization: Bearer <密钥>` 与 `Content-Type: application/json`。请求体格式如下：
+
+```json
+{
+  "model": "deepseek-flash",
+  "messages": [
+    {"role": "system", "content": "将意图映射到 objective，返回允许的 action、中文 reason 和可选的 clarification。"},
+    {"role": "user", "content": "{\"intent\":\"保存必须准时，界面尽量流畅\",\"constraints\":{\"max_periodic_misses\":0,\"max_foreground_p95_ms\":null,\"min_background_tasks_per_second\":null},\"metrics\":{\"periodic_misses\":2},\"allowed_actions\":[\"NO_OP\",\"PROTECT_DEADLINE\"]}"}
+  ],
+  "thinking": {"type": "disabled"},
+  "response_format": {"type": "json_object"},
+  "max_tokens": 400
+}
+```
+
+使用 DeepSeek 分析意图时，请求包含输入的意图文本、汇总指标与本轮允许的动作。自动采集的 PID 和进程名称仅在本地处理，试跑报告根据本机采样生成。`.env` 已加入 Git 忽略项。
 
 ## 接口与进度
 
 - [Python 接口文档](http://127.0.0.1:8000/docs) 可直接调用实验接口。`POST /api/experiment/start` 支持 `{"headless":true}`，用于无窗口验证。
-- Spring Boot 当前提供固定路由的接口转发。授权签发、进程白名单执行校验、H2 审计与自动回滚属于后续闭环。当前阶段的优先级建议仅在预览中返回。
+- Spring Boot 提供固定路由的接口转发。试跑只接受本轮已生成的建议，执行前核对进程身份与优先级，采样完成后读回确认恢复。

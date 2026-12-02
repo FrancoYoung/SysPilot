@@ -4,20 +4,21 @@ import os
 import subprocess
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Lock, Thread
-from typing import Literal
+from threading import Event, Lock, Thread
+from typing import Annotated, Literal
 from uuid import uuid4
 
 import psutil
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from diagnosis import preview
+from trial_report import summarize_trial
 from workload import PERIODIC_DEADLINE, PERIODIC_INTERVAL, ForegroundResponse
 
 WINDOW_SECONDS = 5
@@ -30,6 +31,7 @@ MEASUREMENT_FIELDS = (
     "periodic_tasks", "periodic_misses",
 )
 PRIORITIES = {32: "Normal", 16384: "Below Normal", 64: "Idle", 32768: "Above Normal", 128: "High", 256: "Realtime"}
+TRIAL_PRIORITIES = {label: value for value, label in PRIORITIES.items() if label not in ("High", "Realtime")}
 
 
 class Worker:
@@ -57,7 +59,9 @@ class Worker:
             startup = ready.result(timeout=WORKER_START_TIMEOUT)
             if not startup:
                 raise RuntimeError("负载进程在就绪前退出。")
-            process = psutil.Process(json.loads(startup)["pid"])
+            startup = json.loads(startup)
+            self.first_release_at = startup.get("first_release_at")
+            process = psutil.Process(startup["pid"])
             if process.pid != self.child.pid and process.ppid() != self.child.pid:
                 raise RuntimeError("负载进程的 PID 与启动器不匹配。")
             self.process = process
@@ -74,6 +78,13 @@ class Worker:
     def read_priority(self):
         value = self.process.nice()
         return PRIORITIES.get(value, str(value))
+
+    def set_priority(self, label):
+        if not self.process.is_running() or self.process.create_time() != self.created_at:
+            raise psutil.NoSuchProcess(self.process.pid)
+        self.process.nice(TRIAL_PRIORITIES[label])
+        if self.read_priority() != label:
+            raise RuntimeError("优先级读回与目标不一致。")
 
     def read_samples(self, ready):
         with self.child.stdout as stream:
@@ -159,6 +170,11 @@ class Experiment:
         self.baseline = None
         self.released_pressure = None
         self.response = ForegroundResponse()
+        self.analysis = None
+        self.trial = None
+        self.trial_event = None
+        self.trial_changes = []
+        self.trial_finished_at = None
 
     def set_phase(self, phase):
         self.phase = phase
@@ -178,6 +194,8 @@ class Experiment:
         self.set_phase("pressure")
 
     def release_pressure(self, pressure):
+        if not self.finish_trial("cancelled"):
+            raise HTTPException(409, "仍有优先级未恢复，请结束实验清理负载。")
         for worker in self.background:
             worker.stop()
         self.background.clear()
@@ -185,19 +203,91 @@ class Experiment:
         self.set_phase("recovery")
 
     def stop(self):
+        self.finish_trial("cancelled")
         for worker in [*self.background, self.periodic, self.foreground]:
             worker.stop()
 
-    def snapshot(self):
+    def start_trial(self, analysis_id):
+        if self.trial_changes:
+            raise HTTPException(409, "已有试跑或恢复任务未完成。")
+        analysis = self.analysis
+        if not analysis or analysis["analysis_id"] != analysis_id or analysis["evidence"]["phase"] != self.phase:
+            raise HTTPException(409, "实验状态已变化，请重新调用 Agent。")
+        before = self.snapshot(measurement_started=self.trial_finished_at)
+        if (before["foreground_p95_ms"] is None or before["periodic_tasks"] is None
+            or not all(row["running"] for row in before["processes"])):
+            raise HTTPException(409, "请等待完整采样窗口后再试跑。")
+        workers = {worker.process.pid: worker for worker in [self.periodic, *self.background]}
+        changes = []
+        for target in analysis["targets"]:
+            worker = workers.get(target["pid"])
+            try:
+                valid = (worker is not None and worker.process.is_running() and worker.created_at == target["created_at"]
+                         and target["priority"] in TRIAL_PRIORITIES and target["suggested_priority"] in TRIAL_PRIORITIES
+                         and worker.read_priority() == target["priority"])
+            except (psutil.Error, OSError):
+                valid = False
+            if not valid:
+                raise HTTPException(409, "目标进程或优先级已变化，请重新调用 Agent。")
+            changes.append((worker, target))
+        if not changes:
+            raise HTTPException(409, "当前建议无需调整进程。")
+
+        self.trial = {
+            "status": "running", "analysis_id": analysis_id, "phase": self.phase,
+            "intent": analysis.get("intent"),
+            "before": {key: before[key] for key in MEASUREMENT_FIELDS},
+        }
+        self.analysis = None
+        self.trial_event = Event()
+        try:
+            applied = Counter()
+            for worker, target in changes:
+                previous, requested = target["priority"], target["suggested_priority"]
+                self.trial_changes.append((worker, previous, requested))
+                worker.set_priority(requested)
+                applied[worker.role, previous, requested] += 1
+            self.trial["actions"] = [
+                {"role": role, "before": previous, "after": requested, "count": count}
+                for (role, previous, requested), count in applied.items()
+            ]
+            Thread(target=complete_trial, args=(self, self.trial_event, time.perf_counter()), daemon=True).start()
+        except (psutil.Error, OSError, RuntimeError):
+            self.finish_trial("failed")
+            raise HTTPException(409, "试跑未能应用，请查看恢复状态。")
+
+    def finish_trial(self, status, after=None):
+        if not self.trial_changes:
+            return True
+        self.trial_event.set()
+        unrestored = []
+        for worker, priority, requested in reversed(self.trial_changes):
+            try:
+                worker.set_priority(priority)
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.Error, OSError, RuntimeError):
+                unrestored.append((worker, priority, requested))
+        self.trial_changes = unrestored
+        report = None
+        if status == "completed" and not unrestored:
+            report = summarize_trial(self.trial["intent"], self.trial["before"], after)
+        self.trial = dict(self.trial, status=status if not unrestored else "failed", after=after,
+                          restored=not unrestored, report=report)
+        self.trial_finished_at = time.perf_counter()
+        return not unrestored
+
+    def snapshot(self, measurement_started=None):
         now = time.perf_counter()
         observed_at = datetime.now(timezone.utc)
-        start = max(self.phase_started, now - WINDOW_SECONDS)
-        ready = now - self.phase_started >= WINDOW_SECONDS
+        phase_start = max(self.phase_started, measurement_started or self.phase_started)
+        start = max(phase_start, now - WINDOW_SECONDS)
+        ready = now - phase_start >= WINDOW_SECONDS
         workers = [self.foreground, self.periodic, *self.background]
         processes = [worker.status() for worker in workers]
         latencies = sorted(
             sample["latency_ms"] for sample in self.foreground.samples_since(start)
-            if sample["submitted_at"] >= self.phase_started and sample["time"] <= now
+            if sample["submitted_at"] >= phase_start and sample["time"] <= now
         )
         p95 = None
         if ready and latencies and processes[0]["running"]:
@@ -213,17 +303,25 @@ class Experiment:
             for sample in worker.samples_since(start)
             for finished in sample["completions"]
         )
-        releases = [
-            sample for sample in self.periodic.samples_since(start)
-            if sample["released_at"] >= start and sample["time"] <= now
-        ]
-        periodic_tasks = len(releases) if releases and processes[1]["running"] else None
+        periodic_tasks = periodic_misses = None
+        first_release = self.periodic.first_release_at
+        if first_release is not None and processes[1]["running"]:
+            first = max(0, math.ceil((start - first_release) / PERIODIC_INTERVAL))
+            last = math.floor((now - PERIODIC_DEADLINE - first_release) / PERIODIC_INTERVAL)
+            if last >= first:
+                on_time = sum(
+                    first <= round((sample["released_at"] - first_release) / PERIODIC_INTERVAL) <= last
+                    for sample in self.periodic.samples_since(start)
+                    if not sample["missed"] and sample["time"] <= now
+                )
+                periodic_tasks = last - first + 1
+                periodic_misses = periodic_tasks - on_time
         metrics = {
             "foreground_p95_ms": p95,
             "foreground_tasks_per_second": round(len(latencies) / WINDOW_SECONDS, 2) if p95 is not None else None,
             "background_tasks_per_second": round(completed / WINDOW_SECONDS, 2) if ready else None,
             "periodic_tasks": periodic_tasks,
-            "periodic_misses": sum(sample["missed"] for sample in releases) if periodic_tasks is not None else None,
+            "periodic_misses": periodic_misses,
         }
         measurement = metrics if p95 is not None else None
         return {
@@ -249,6 +347,7 @@ class Experiment:
             "system_cpu_percent": psutil.cpu_percent(),
             "system_memory_percent": psutil.virtual_memory().percent,
             "processes": processes,
+            "trial": self.trial,
         }
 
 
@@ -263,10 +362,33 @@ class PressureRequest(BaseModel):
 
 class PreviewRequest(BaseModel):
     goal: Literal["foreground", "background"] = "foreground"
+    intent: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
+
+
+class TrialRequest(BaseModel):
+    analysis_id: str
 
 
 experiment: Experiment | None = None
 state_lock = Lock()
+
+
+def complete_trial(current, cancelled, started_at):
+    if cancelled.wait(WINDOW_SECONDS + 0.25):
+        return
+    with state_lock:
+        if experiment is not current or cancelled.is_set():
+            return
+        after = None
+        try:
+            sample = current.snapshot(measurement_started=started_at)
+            priorities = {row["pid"]: row["priority"] for row in sample["processes"]}
+            applied = all(priorities.get(worker.process.pid) == requested for worker, _, requested in current.trial_changes)
+            if (sample["foreground_p95_ms"] is not None and sample["periodic_tasks"] is not None
+                and applied and all(row["running"] for row in sample["processes"])):
+                after = {key: sample[key] for key in MEASUREMENT_FIELDS}
+        finally:
+            current.finish_trial("completed" if after else "failed", after)
 
 
 def active_experiment():
@@ -315,10 +437,13 @@ def start_experiment(request: StartRequest):
 def record_baseline():
     with state_lock:
         current = active_experiment()
-        snapshot = current.snapshot()
+        if current.trial_changes:
+            raise HTTPException(409, "请等待试跑和恢复完成。")
+        snapshot = current.snapshot(measurement_started=current.trial_finished_at)
         if current.phase != "idle" or snapshot["foreground_p95_ms"] is None:
             raise HTTPException(409, "请等待无压力采样窗口完成后记录基线。")
         current.baseline = {field: snapshot[field] for field in MEASUREMENT_FIELDS}
+        current.analysis = None
         snapshot["comparison"]["baseline"] = current.baseline
         return dict(snapshot, baseline_p95_ms=current.baseline["foreground_p95_ms"])
 
@@ -327,6 +452,8 @@ def record_baseline():
 def start_pressure(request: PressureRequest):
     with state_lock:
         current = active_experiment()
+        if current.trial_changes:
+            raise HTTPException(409, "请等待试跑和恢复完成。")
         if current.phase != "idle" or current.baseline is None:
             raise HTTPException(409, "请先记录无压力基线，每轮实验只启动一次后台压力。")
         current.apply_pressure(request.workers)
@@ -340,22 +467,55 @@ def release_pressure():
         if current.phase == "idle":
             raise HTTPException(409, "请先启动后台压力。")
         if current.phase == "pressure":
-            current.release_pressure(current.snapshot()["comparison"]["pressure"])
+            pressure = current.snapshot(measurement_started=current.trial_finished_at)["comparison"]["pressure"]
+            if current.trial and current.trial["phase"] == "pressure" and (current.trial_changes or pressure is None):
+                pressure = current.trial["before"]
+            current.release_pressure(pressure)
         return current.snapshot()
 
 
 @app.post("/api/experiment/preview")
 def preview_experiment(request: PreviewRequest):
     with state_lock:
-        snapshot = active_experiment().snapshot()
+        current = experiment
+        if current and current.trial_changes:
+            raise HTTPException(409, "请等待试跑和恢复完成。")
+        snapshot = current.snapshot() if current else None
+        baseline = current.baseline if current else None
+        trial_finished_at = current.trial_finished_at if current else None
+    if snapshot is None:
+        cores = psutil.cpu_percent(interval=0.2, percpu=True)
+        return preview(request.goal, {
+            "phase": "system",
+            "system_cpu_percent": round(sum(cores) / len(cores), 1),
+            "system_memory_percent": psutil.virtual_memory().percent,
+            "logical_cpus": len(cores),
+            "busy_cores": sum(load >= 85 for load in cores),
+        }, [], intent_text=request.intent)
+
     workers = [
-        row for row in snapshot["processes"] if row["role"] == "background" and row["running"] and row["priority"] is not None
+        row for row in snapshot["processes"] if row["role"] in ("background", "periodic") and row["running"]
+        and row["priority"] in TRIAL_PRIORITIES
     ]
     evidence = {key: snapshot[key] for key in (
         "id", "observed_at", "window_started_at", "phase", "window_seconds", "foreground_samples", "foreground_p95_ms",
-        "baseline_p95_ms", "background_tasks_per_second", "periodic_tasks", "periodic_misses",
+        "baseline_p95_ms", "background_tasks_per_second", "periodic_tasks", "periodic_misses", "periodic_deadline_ms",
     )}
-    return preview(request.goal, dict(evidence, minimum_increase=MINIMUM_INCREASE), workers)
+    result = preview(request.goal, dict(evidence, minimum_increase=MINIMUM_INCREASE), workers, intent_text=request.intent)
+    with state_lock:
+        if (experiment is not current or current.phase_started_at != snapshot["phase_started_at"]
+            or current.trial_changes or current.trial_finished_at != trial_finished_at or current.baseline is not baseline):
+            raise HTTPException(409, "实验状态已变化，请重新调用 Agent。")
+        current.analysis = dict(result, analysis_id=str(uuid4()))
+        return current.analysis
+
+
+@app.post("/api/experiment/trial", status_code=202)
+def start_trial(request: TrialRequest):
+    with state_lock:
+        current = active_experiment()
+        current.start_trial(request.analysis_id)
+        return current.snapshot()
 
 
 @app.post("/api/experiment/stop", status_code=204)

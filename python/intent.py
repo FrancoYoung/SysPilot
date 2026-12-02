@@ -1,0 +1,109 @@
+import re
+import unicodedata
+
+
+OBJECTIVES = {"foreground": "优先降低前台延迟", "background": "优先提高后台吞吐量", "deadline": "优先减少定时任务超时"}
+CLARIFICATION = "你想优先改善前台流畅度、后台吞吐量，还是定时任务准时率？"
+CONSTRAINT_CLARIFICATION = "请把数值目标写成前台 P95 不超过多少毫秒、后台每秒至少完成多少任务，或定时任务最多超时几次。"
+TERMS = {
+    "foreground": re.compile(r"前台|界面|动画|交互|卡顿|流畅|p95"),
+    "background": re.compile(r"后台|批处理|吞吐量"),
+    "deadline": re.compile(r"定时|保存|截止|超时|准时|按时"),
+}
+CONSTRAINTS = {
+    "max_periodic_misses": (
+        "deadline", re.compile(r"(?:最多|不超过|不能超过|≤|<=)\s*(?:超时\s*)?(\d+)\s*次"),
+    ),
+    "max_foreground_p95_ms": (
+        "foreground", re.compile(r"(?:不超过|不能超过|不得超过|控制在|至多|最多|≤|<=)\s*(\d+(?:\.\d+)?)\s*(?:毫秒|ms)"),
+    ),
+    "min_background_tasks_per_second": (
+        "background", re.compile(r"(?:至少|不低于|不能低于|≥|>=)\s*(?:完成\s*)?(\d+(?:\.\d+)?)\s*个?任务"),
+    ),
+}
+HARD_DEADLINE = re.compile(
+    r"(?<!不是)(?<!不)(?:必须|务必|一定要|(?<!想)要)\s*(?:按时|准时|不超时)"
+    r"|(?:不能|不得|不要|不允许)\s*(?:有|出现)?(?:任何|一次)?\s*超时|零超时"
+)
+TOLERANCE = re.compile(r"可以接受|可以慢|可慢|无所谓|不用管|不要管|不重要|可以牺牲")
+PRIORITY = re.compile(r"优先|最重要|第一位")
+UNSUPPORTED = re.compile(r"杀掉|杀死|终止|强制关闭|结束进程|关闭进程|暂停进程|卸载|删除|关机|重启")
+NEGATED_PRIORITY = re.compile(
+    r"(?:不要|不用|不必|不需要|无需|无须|别)(?:把|让|给)?(?:前台|后台|定时任务|保存)?优先"
+    r"|(?:不要|不用|不必|不需要|无需|无须|别)(?:降低|下调|调低|提高|上调|调高|调整|改变|修改)[^,。;!?]{0,12}优先级"
+)
+
+
+def normalize(text):
+    return unicodedata.normalize("NFKC", text).lower()
+
+
+def unsupported_intent(text):
+    text = normalize(text)
+    return bool(UNSUPPORTED.search(text) or NEGATED_PRIORITY.search(text))
+
+
+def extract_constraints(text):
+    text = normalize(text)
+    constraints = dict.fromkeys(CONSTRAINTS)
+    remaining = list(text)
+    for clause in re.finditer(r"[^,。;!?\n]+", text):
+        value = clause.group()
+        for key, (objective, pattern) in CONSTRAINTS.items():
+            if not TERMS[objective].search(value):
+                continue
+            if objective == "background" and not re.search(r"每秒|[/／]\s*秒", value):
+                continue
+            numbers = []
+            for match in pattern.finditer(value):
+                number = int(match[1]) if objective == "deadline" else float(match[1])
+                if not 0 <= number <= 1_000_000:
+                    return None
+                numbers.append(number)
+                start, end = (clause.start() + offset for offset in match.span())
+                remaining[start:end] = " " * (end - start)
+            if numbers:
+                previous = constraints[key]
+                choose = max if objective == "background" else min
+                constraints[key] = choose(numbers if previous is None else [previous, *numbers])
+        if TERMS["deadline"].search(value) and HARD_DEADLINE.search(value) and not re.search(r"尽量|最好", value):
+            constraints["max_periodic_misses"] = 0
+
+    if re.search(r"\d", "".join(remaining).replace("p95", "")):
+        return None
+    return constraints
+
+
+def describe_intent(objective, constraints):
+    checks = {}
+    misses = constraints["max_periodic_misses"]
+    p95 = constraints["max_foreground_p95_ms"]
+    throughput = constraints["min_background_tasks_per_second"]
+    if misses is not None:
+        checks["deadline"] = "定时任务零超时" if misses == 0 else f"定时任务最多超时 {misses} 次"
+    if p95 is not None:
+        checks["foreground"] = f"前台 P95 不超过 {p95:g} 毫秒"
+    if throughput is not None:
+        checks["background"] = f"后台每秒至少完成 {throughput:g} 个任务"
+    goal = f"优先验证{checks.pop(objective)}" if objective in checks else OBJECTIVES[objective]
+    return {"summary": "，".join([goal, *checks.values()]), "objective": objective, "constraints": constraints}
+
+
+def local_intent(text, constraints):
+    text = normalize(text)
+    active = set()
+    priority = set()
+    for clause in re.split(r"[,。;!?\n]", text):
+        if TOLERANCE.search(clause):
+            continue
+        objectives = {objective for objective, terms in TERMS.items() if terms.search(clause)}
+        active.update(objectives)
+        if PRIORITY.search(clause):
+            priority.update(objectives)
+
+    if constraints["max_periodic_misses"] is not None and len(active) > 1 and not priority:
+        active.discard("deadline")
+    choices = priority or active
+    if len(choices) != 1:
+        return None
+    return describe_intent(choices.pop(), constraints)

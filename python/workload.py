@@ -173,8 +173,7 @@ def run_background():
             completions = []
 
 
-def run_periodic():
-    release = time.perf_counter() + PERIODIC_INTERVAL
+def run_periodic(release):
     while True:
         delay = release - time.perf_counter()
         if delay > 0:
@@ -198,10 +197,13 @@ if __name__ == "__main__":
     parser.add_argument("--feedback", action="store_true")
     args = parser.parse_args()
     psutil.Process().cpu_affinity([args.core])
-    print(json.dumps({"pid": os.getpid()}), flush=True)
+    startup = {"pid": os.getpid()}
+    if args.role == "periodic":
+        startup["first_release_at"] = time.perf_counter() + PERIODIC_INTERVAL
+    print(json.dumps(startup), flush=True)
     if args.role == "foreground":
         run_foreground(args.headless, args.feedback)
     elif args.role == "periodic":
-        run_periodic()
+        run_periodic(startup["first_release_at"])
     else:
         run_background()
