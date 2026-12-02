@@ -18,12 +18,17 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from diagnosis import preview
+from workload import PERIODIC_DEADLINE, PERIODIC_INTERVAL, ForegroundResponse
 
 WINDOW_SECONDS = 5
 WORKER_START_TIMEOUT = 5
 CPU_SAMPLE_MIN_SECONDS = 0.5
 MINIMUM_INCREASE = 0.20
 WORKLOAD = Path(__file__).with_name("workload.py")
+MEASUREMENT_FIELDS = (
+    "foreground_p95_ms", "foreground_tasks_per_second", "background_tasks_per_second",
+    "periodic_tasks", "periodic_misses",
+)
 PRIORITIES = {32: "Normal", 16384: "Below Normal", 64: "Idle", 32768: "Above Normal", 128: "High", 256: "Realtime"}
 
 
@@ -32,12 +37,18 @@ class Worker:
         command = [sys.executable, str(WORKLOAD), role, str(core)]
         if headless:
             command.append("--headless")
+        feedback = role == "foreground" and not headless
+        if feedback:
+            command.append("--feedback")
         self.role = role
         self.core = core
         self.samples = deque(maxlen=600)
         self.lock = Lock()
         self.process = None
-        self.child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        self.child = subprocess.Popen(
+            command, stdin=subprocess.PIPE if feedback else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, text=True, encoding="utf-8",
+        )
         ready = Future()
         self.reader = Thread(target=self.read_samples, args=(ready,), daemon=True)
         self.reader.start()
@@ -79,6 +90,13 @@ class Worker:
     def samples_since(self, start):
         with self.lock:
             return [sample for sample in self.samples if sample["time"] >= start]
+
+    def show_response(self, level):
+        if self.child.stdin is not None:
+            try:
+                os.write(self.child.stdin.fileno(), str(level).encode("ascii"))
+            except OSError:
+                pass
 
     def status(self):
         running = self.process.is_running()
@@ -122,6 +140,8 @@ class Worker:
                 self.child.kill()
                 self.child.wait()
         self.reader.join(timeout=1)
+        if self.child.stdin is not None:
+            self.child.stdin.close()
 
 
 class Experiment:
@@ -129,14 +149,20 @@ class Experiment:
         self.id = str(uuid4())
         self.core = core
         self.foreground = Worker("foreground", core, headless)
+        try:
+            self.periodic = Worker("periodic", core)
+        except Exception:
+            self.foreground.stop()
+            raise
         self.background = []
         self.set_phase("idle")
         self.baseline = None
         self.released_pressure = None
+        self.response = ForegroundResponse()
 
     def set_phase(self, phase):
         self.phase = phase
-        self.phase_started = time.monotonic()
+        self.phase_started = time.perf_counter()
         self.phase_started_at = datetime.now(timezone.utc).isoformat()
 
     def apply_pressure(self, count):
@@ -151,8 +177,7 @@ class Experiment:
         self.background = workers
         self.set_phase("pressure")
 
-    def release_pressure(self):
-        pressure = self.snapshot()["comparison"]["pressure"]
+    def release_pressure(self, pressure):
         for worker in self.background:
             worker.stop()
         self.background.clear()
@@ -160,15 +185,15 @@ class Experiment:
         self.set_phase("recovery")
 
     def stop(self):
-        for worker in [*self.background, self.foreground]:
+        for worker in [*self.background, self.periodic, self.foreground]:
             worker.stop()
 
     def snapshot(self):
-        now = time.monotonic()
+        now = time.perf_counter()
         observed_at = datetime.now(timezone.utc)
         start = max(self.phase_started, now - WINDOW_SECONDS)
         ready = now - self.phase_started >= WINDOW_SECONDS
-        workers = [self.foreground, *self.background]
+        workers = [self.foreground, self.periodic, *self.background]
         processes = [worker.status() for worker in workers]
         latencies = sorted(
             sample["latency_ms"] for sample in self.foreground.samples_since(start)
@@ -177,18 +202,28 @@ class Experiment:
         p95 = None
         if ready and latencies and processes[0]["running"]:
             p95 = round(latencies[math.ceil(len(latencies) * 0.95) - 1], 2)
+        baseline_p95 = self.baseline["foreground_p95_ms"] if self.baseline else None
+        previous_level = self.response.level
+        self.response.update(p95, baseline_p95, now)
+        if previous_level != self.response.level:
+            self.foreground.show_response(self.response.level)
         completed = sum(
             start <= finished <= now
             for worker in self.background
             for sample in worker.samples_since(start)
             for finished in sample["completions"]
         )
-        foreground_rate = round(len(latencies) / WINDOW_SECONDS, 2) if p95 is not None else None
-        background_rate = round(completed / WINDOW_SECONDS, 2) if ready else None
+        releases = [
+            sample for sample in self.periodic.samples_since(start)
+            if sample["released_at"] >= start and sample["time"] <= now
+        ]
+        periodic_tasks = len(releases) if releases and processes[1]["running"] else None
         metrics = {
             "foreground_p95_ms": p95,
-            "foreground_tasks_per_second": foreground_rate,
-            "background_tasks_per_second": background_rate,
+            "foreground_tasks_per_second": round(len(latencies) / WINDOW_SECONDS, 2) if p95 is not None else None,
+            "background_tasks_per_second": round(completed / WINDOW_SECONDS, 2) if ready else None,
+            "periodic_tasks": periodic_tasks,
+            "periodic_misses": sum(sample["missed"] for sample in releases) if periodic_tasks is not None else None,
         }
         measurement = metrics if p95 is not None else None
         return {
@@ -201,8 +236,11 @@ class Experiment:
             "window_seconds": WINDOW_SECONDS,
             "window_ready": ready,
             "foreground_samples": len(latencies),
+            "foreground_response": self.response.status(),
+            "periodic_interval_seconds": PERIODIC_INTERVAL,
+            "periodic_deadline_ms": round(PERIODIC_DEADLINE * 1000),
             **metrics,
-            "baseline_p95_ms": self.baseline["foreground_p95_ms"] if self.baseline else None,
+            "baseline_p95_ms": baseline_p95,
             "comparison": {
                 "baseline": self.baseline,
                 "pressure": measurement if self.phase == "pressure" else self.released_pressure,
@@ -280,11 +318,7 @@ def record_baseline():
         snapshot = current.snapshot()
         if current.phase != "idle" or snapshot["foreground_p95_ms"] is None:
             raise HTTPException(409, "请等待无压力采样窗口完成后记录基线。")
-        current.baseline = {
-            metric: snapshot[metric] for metric in (
-                "foreground_p95_ms", "foreground_tasks_per_second", "background_tasks_per_second",
-            )
-        }
+        current.baseline = {field: snapshot[field] for field in MEASUREMENT_FIELDS}
         snapshot["comparison"]["baseline"] = current.baseline
         return dict(snapshot, baseline_p95_ms=current.baseline["foreground_p95_ms"])
 
@@ -306,7 +340,7 @@ def release_pressure():
         if current.phase == "idle":
             raise HTTPException(409, "请先启动后台压力。")
         if current.phase == "pressure":
-            current.release_pressure()
+            current.release_pressure(current.snapshot()["comparison"]["pressure"])
         return current.snapshot()
 
 
@@ -319,7 +353,7 @@ def preview_experiment(request: PreviewRequest):
     ]
     evidence = {key: snapshot[key] for key in (
         "id", "observed_at", "window_started_at", "phase", "window_seconds", "foreground_samples", "foreground_p95_ms",
-        "baseline_p95_ms", "background_tasks_per_second",
+        "baseline_p95_ms", "background_tasks_per_second", "periodic_tasks", "periodic_misses",
     )}
     return preview(request.goal, dict(evidence, minimum_increase=MINIMUM_INCREASE), workers)
 

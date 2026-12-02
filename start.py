@@ -21,7 +21,7 @@ FRONTEND_DIR = ROOT / "frontend"
 RUN_DIR = ROOT / ".syspilot"
 PYTHON_URL = "http://127.0.0.1:8000"
 BACKEND_URL = "http://127.0.0.1:18080"
-DASHBOARD_URL = "http://127.0.0.1:5173"
+DASHBOARD_PORT = 5173
 HTTP = build_opener(ProxyHandler({}))
 
 
@@ -100,11 +100,20 @@ def prepare_frontend():
 
 
 def ensure_ports_free():
-    for port in (8000, 18080, 5173):
+    for port in (8000, 18080):
         with socket.socket() as probe:
             probe.settimeout(0.5)
             if probe.connect_ex(("127.0.0.1", port)) == 0:
                 raise RuntimeError(f"本机端口 {port} 已有服务监听，请关闭该服务后重试。")
+
+
+def choose_dashboard_port():
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", DASHBOARD_PORT))
+        except OSError:
+            probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def start_service(services, name, command, directory=ROOT):
@@ -181,12 +190,14 @@ def launch(open_browser):
         wait_ready(services, PYTHON_URL)
         start_service(services, "Spring", [java, "-jar", jar], BACKEND_DIR)
         wait_ready(services, BACKEND_URL)
-        start_service(services, "Vite", [node, vite], FRONTEND_DIR)
-        wait_ready(services, DASHBOARD_URL)
-        print(f"SysPilot 已启动。看板地址 {DASHBOARD_URL}，按 Ctrl+C 停止。", flush=True)
+        dashboard_port = choose_dashboard_port()
+        dashboard_url = f"http://127.0.0.1:{dashboard_port}"
+        start_service(services, "Vite", [node, vite, "--port", dashboard_port], FRONTEND_DIR)
+        wait_ready(services, dashboard_url)
+        print(f"SysPilot 已启动。看板地址 {dashboard_url}，按 Ctrl+C 停止。", flush=True)
         if open_browser:
             try:
-                os.startfile(DASHBOARD_URL)
+                os.startfile(dashboard_url)
             except OSError:
                 print("无法自动打开浏览器，请手动访问看板地址。", flush=True)
         while True:
