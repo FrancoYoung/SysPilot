@@ -4,7 +4,15 @@ SysPilot 是 Windows 11 上的 CPU 争用实验平台。第一阶段覆盖实验
 
 ## 启动
 
-准备 Python 3.12（含 Tkinter）、JDK 21、Maven 3.9 和 Node.js 22。在仓库根目录打开三个 PowerShell 终端。
+准备 Python 3.12（含 Tkinter）、JDK 21 和 Node.js 22，确保 `python`、`java` 和 `node` 可从终端运行。首次打包后端还需要 Maven 3.9。
+
+在 Windows 资源管理器中双击 `start.cmd`，或在仓库根目录运行 `.\start.cmd`。首次启动会创建 Python 虚拟环境、安装依赖并打包后端。三个服务就绪后会自动打开 [SysPilot 看板](http://127.0.0.1:5173)。
+
+在启动窗口按 `Ctrl+C` 结束当前实验并停止服务。运行日志位于 `.syspilot` 目录。只启动服务时可运行 `.\start.cmd --no-browser`。
+
+### 手动启动
+
+在仓库根目录打开三个 PowerShell 终端。
 
 **终端一 · Python 实验服务**
 
