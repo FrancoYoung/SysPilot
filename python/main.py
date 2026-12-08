@@ -373,6 +373,134 @@ experiment: Experiment | None = None
 state_lock = Lock()
 
 
+class ProcessMonitor:
+    def __init__(self):
+        self.lock = Lock()
+        self.tracked = {}
+        self.last_sampled_at = 0.0
+        self.cached = None
+        self.logical_cpus = psutil.cpu_count(logical=True) or 1
+
+    def sample(self, managed_processes):
+        now = time.monotonic()
+        with self.lock:
+            if self.cached is not None and now - self.last_sampled_at < CPU_SAMPLE_MIN_SECONDS:
+                return self._merge_managed(self.cached, managed_processes)
+            seen = set()
+            items = []
+            total_count = 0
+            for proc in psutil.process_iter(["pid", "name", "create_time"]):
+                pid = proc.info.get("pid")
+                if not pid:
+                    continue
+                total_count += 1
+                created_at = proc.info.get("create_time") or 0.0
+                key = (pid, created_at)
+                seen.add(key)
+                tracked_proc = self.tracked.get(key)
+                if tracked_proc is None:
+                    tracked_proc = proc
+                    self.tracked[key] = tracked_proc
+                    try:
+                        tracked_proc.cpu_percent(interval=None)
+                    except (psutil.Error, OSError):
+                        continue
+                    raw_cpu = 0.0
+                else:
+                    try:
+                        raw_cpu = tracked_proc.cpu_percent(interval=None)
+                    except (psutil.Error, OSError):
+                        continue
+                try:
+                    memory_mb = round(tracked_proc.memory_info().rss / (1024 * 1024), 1)
+                except (psutil.Error, OSError):
+                    memory_mb = None
+                try:
+                    priority_val = tracked_proc.nice()
+                    priority = PRIORITIES.get(priority_val, str(priority_val))
+                except (psutil.Error, OSError):
+                    priority = None
+                cpu_percent = round(min(100.0, raw_cpu / self.logical_cpus), 1)
+                items.append({
+                    "pid": pid,
+                    "name": proc.info.get("name") or f"PID {pid}",
+                    "created_at": created_at,
+                    "cpu_percent": cpu_percent,
+                    "core_cpu_percent": round(raw_cpu, 1),
+                    "memory_mb": memory_mb,
+                    "priority": priority,
+                    "role": "other",
+                    "running": True,
+                    "is_experiment": False,
+                })
+            for stale_key in list(self.tracked.keys()):
+                if stale_key not in seen:
+                    del self.tracked[stale_key]
+            self.last_sampled_at = now
+            self.cached = {
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "logical_cpus": self.logical_cpus,
+                "system_cpu_percent": round(psutil.cpu_percent(interval=None), 1),
+                "system_memory_percent": round(psutil.virtual_memory().percent, 1),
+                "total_processes": total_count,
+                "processes": items,
+            }
+            return self._merge_managed(self.cached, managed_processes)
+
+    def _merge_managed(self, snapshot, managed_processes):
+        managed_by_pid = {row["pid"]: row for row in managed_processes}
+        merged = []
+        included_pids = set()
+        for item in snapshot["processes"]:
+            managed = managed_by_pid.get(item["pid"])
+            if managed is not None:
+                included_pids.add(item["pid"])
+                core_cpu = managed.get("cpu_percent")
+                sys_cpu = (
+                    round(min(100.0, core_cpu / self.logical_cpus), 1)
+                    if core_cpu is not None
+                    else item["cpu_percent"]
+                )
+                merged.append({
+                    **item,
+                    "role": managed["role"],
+                    "core": managed.get("core"),
+                    "running": managed["running"],
+                    "original_priority": managed.get("original_priority"),
+                    "priority": managed.get("priority") or item["priority"],
+                    "cpu_percent": sys_cpu,
+                    "core_cpu_percent": round(core_cpu, 1) if core_cpu is not None else item["core_cpu_percent"],
+                    "is_experiment": True,
+                })
+            else:
+                merged.append(item)
+        for managed in managed_processes:
+            if managed["pid"] not in included_pids:
+                core_cpu = managed.get("cpu_percent")
+                merged.append({
+                    "pid": managed["pid"],
+                    "name": managed["name"],
+                    "created_at": managed["created_at"],
+                    "cpu_percent": round(min(100.0, core_cpu / self.logical_cpus), 1) if core_cpu is not None else 0.0,
+                    "core_cpu_percent": round(core_cpu, 1) if core_cpu is not None else 0.0,
+                    "memory_mb": None,
+                    "priority": managed.get("priority"),
+                    "original_priority": managed.get("original_priority"),
+                    "core": managed.get("core"),
+                    "role": managed["role"],
+                    "running": managed["running"],
+                    "is_experiment": True,
+                })
+        merged.sort(key=lambda row: (not row["is_experiment"], -(row["cpu_percent"] or 0.0), -(row["memory_mb"] or 0.0)))
+        return {
+            **snapshot,
+            "processes": merged,
+        }
+
+
+process_monitor = ProcessMonitor()
+
+
 def complete_trial(current, cancelled, started_at):
     if cancelled.wait(WINDOW_SECONDS + 0.25):
         return
@@ -411,6 +539,13 @@ app = FastAPI(title="SysPilot 实验服务", lifespan=lifespan)
 @app.get("/api/health")
 def health():
     return {"status": "ok", "platform": os.name}
+
+
+@app.get("/api/processes")
+def list_processes():
+    with state_lock:
+        managed = [worker.status() for worker in [experiment.foreground, experiment.periodic, *experiment.background]] if experiment else []
+    return process_monitor.sample(managed)
 
 
 @app.get("/api/experiment")

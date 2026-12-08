@@ -4,10 +4,12 @@ import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } f
 import { init, use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import ProcessSpace from './components/ProcessSpace.vue'
 
 use([LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer])
 
 const experiment = ref(null)
+const processSnapshot = ref(null)
 const intentText = ref('')
 const lastPreview = ref(null)
 const summary = ref(null)
@@ -25,6 +27,12 @@ let timer
 let observer
 let polling = false
 let revision = 0
+
+const intentPresets = [
+  '保存必须准时，界面尽量流畅',
+  '优先保证前台动画流畅，降低后台影响',
+  '尽量提高后台批处理吞吐量',
+]
 
 const decisions = {
   CLARIFY_INTENT: '需要确认调度目标',
@@ -79,6 +87,13 @@ const sampledSeconds = computed(() => {
   return Math.max(0, Math.min(window_seconds, Math.floor(seconds)))
 })
 
+const currentStepIndex = computed(() => {
+  if (!experiment.value) return 0
+  if (experiment.value.phase === 'idle') return 1
+  if (experiment.value.phase === 'pressure') return 2
+  return 3
+})
+
 const stage = computed(() => {
   const round = experiment.value
   if (!round) return summary.value ? '本轮实验已结束' : 'CPU 调度分析'
@@ -92,20 +107,25 @@ const stage = computed(() => {
 
 const stageHint = computed(() => {
   const round = experiment.value
-  if (!connected.value) return '等待实验服务连接。请确认 start.cmd 启动窗口仍在运行。'
+  if (!connected.value) return '等待实验服务连接。请确认启动脚本仍在运行。'
   if (!round) {
-    if (!summary.value) return '输入一句话分析本机负载，或启动模拟验证调度策略。'
-    return '负载已停止。下方保留本轮结果。'
+    if (!summary.value) return '可直接观察下方本机实时进程空间，或输入一句话分析负载、启动模拟验证调度策略。'
+    return '负载已停止，下方保留本轮实验结果。'
   }
-  if (requiredTaskExited.value) return '前台动画或定时任务已退出。请结束本轮再试。'
+  if (requiredTaskExited.value) return '前台动画或定时任务已退出，请结束本轮后重新开始。'
   if (round.phase === 'idle') return samplesReady.value
-    ? `开始施压时会记录基线，并启动 ${pressureWorkers.value} 个后台进程。`
-    : '等待前台动画和定时任务的基线数据。'
+    ? `基线已就绪。点击「开始施压」将启动 ${pressureWorkers.value} 个后台进程制造 CPU 争用。`
+    : '正在等待前台动画和定时任务的基线采样数据…'
   if (round.phase === 'pressure') return samplesReady.value
-    ? '输入调度意图，按当前负载分析可用策略。'
-    : '等待高压采样，完成后即可调用 Agent。'
-  return sampling.value ? '后台批处理已停止，正在采集恢复数据。' : '查看解除压力后的指标变化。'
+    ? '输入或选择下方调度意图，让 Agent 分析并给出优先级调度策略。'
+    : '正在采集高压状态下的指标，完成后即可调用 Agent。'
+  return sampling.value ? '后台批处理已停止，正在采集恢复数据…' : '已解除压力，可查看三阶段对照与指标恢复情况。'
 })
+
+function applyPreset(text) {
+  intentText.value = text
+  clearProposal()
+}
 
 function formatMetric(value, unit, empty = '未采集') {
   return value == null ? empty : `${value} ${unit}`
@@ -146,6 +166,17 @@ async function request(path, body) {
     throw new Error(typeof data?.detail === 'string' ? data.detail : `请求失败（${response.status}）`)
   }
   return response.json()
+}
+
+async function fetchProcesses() {
+  try {
+    const res = await fetch('/api/processes')
+    if (res.ok) {
+      processSnapshot.value = await res.json()
+    }
+  } catch {
+    // Keep last snapshot on transient errors
+  }
 }
 
 function update(snapshot) {
@@ -202,7 +233,7 @@ async function poll() {
   polling = true
   const currentRevision = revision
   try {
-    const result = await request('')
+    const [result] = await Promise.all([request(''), fetchProcesses()])
     if (currentRevision !== revision) return
     update(result)
     connected.value = true
@@ -229,6 +260,7 @@ async function action(name, body = {}) {
       if (result.evidence.id === experiment.value?.id && body.intent === intentText.value.trim()) lastPreview.value = result
     } else {
       update(result)
+      await fetchProcesses()
       await nextTick()
       if (name === 'trial') trialTitle.value?.focus()
       else workflowTitle.value?.focus({ preventScroll: true })
@@ -241,22 +273,22 @@ async function action(name, body = {}) {
 }
 
 function resizeChart() {
-  if (!timeline.value.clientWidth) return
+  if (!timeline.value?.clientWidth) return
   if (chart) {
     chart.resize()
     return
   }
   chart = init(timeline.value)
   chart.setOption({
-    color: ['#087d69', '#435bd0'],
+    color: ['#0d9488', '#3b82f6'],
     tooltip: { trigger: 'axis' },
     legend: { bottom: 4 },
     grid: { top: 40, bottom: 65, left: 60, right: 70 },
     xAxis: { type: 'time' },
     yAxis: [{ type: 'value', name: '毫秒' }, { type: 'value', name: '任务/秒' }],
     series: [
-      { name: '前台 P95 延迟', type: 'line', yAxisIndex: 0, showSymbol: false },
-      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: false, lineStyle: { type: 'dashed' } },
+      { name: '前台 P95 延迟', type: 'line', yAxisIndex: 0, showSymbol: false, smooth: true },
+      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: false, smooth: true, lineStyle: { type: 'dashed' } },
     ],
   })
   updateChart()
@@ -264,7 +296,7 @@ function resizeChart() {
 
 onMounted(() => {
   observer = new ResizeObserver(resizeChart)
-  observer.observe(timeline.value)
+  if (timeline.value) observer.observe(timeline.value)
   poll()
   timer = setInterval(poll, 1000)
 })
@@ -278,83 +310,157 @@ onUnmounted(() => {
 
 <template>
   <main>
-    <header>
+    <header class="top-header">
       <div>
-        <h1>SysPilot 实验看板</h1>
-        <p>观察前台动画、后台批处理和定时任务如何争用 CPU。</p>
+        <div class="brand-row">
+          <h1>SysPilot</h1>
+          <span class="brand-tag">CPU 争用与进程可视化看板</span>
+        </div>
+        <p class="subtitle">实时洞察本机高占用进程，直观对比前台动画、后台批处理与定时任务的调度效果。</p>
       </div>
-      <span class="status" :class="{ online: connected }">{{ connected ? '实验服务已连接' : '实验服务未连接' }}</span>
+      <span class="status" :class="{ online: connected }">
+        <span class="status-dot"></span>
+        {{ connected ? '实验服务已连接' : '实验服务未连接' }}
+      </span>
     </header>
 
+    <!-- Main Process Space Visualization -->
+    <ProcessSpace
+      :process-snapshot="processSnapshot"
+      :experiment="experiment"
+      :proposal="proposal"
+      :trial="trial"
+      :connected="connected"
+    />
+
+    <!-- Workflow & Intent Control Card -->
     <section class="panel workflow" aria-labelledby="workflow-title">
-      <h2 id="workflow-title" ref="workflowTitle" tabindex="-1" aria-live="polite">{{ stage }}</h2>
-      <p>{{ stageHint }}</p>
+      <div class="workflow-top">
+        <div>
+          <h2 id="workflow-title" ref="workflowTitle" tabindex="-1" aria-live="polite">{{ stage }}</h2>
+          <p class="stage-hint">{{ stageHint }}</p>
+        </div>
+        <ol class="stepper" aria-label="实验流程">
+          <li :class="{ done: currentStepIndex > 0, current: currentStepIndex === 0 }">1. 实时观察</li>
+          <li :class="{ done: currentStepIndex > 1, current: currentStepIndex === 1 }">2. 基线采样</li>
+          <li :class="{ done: currentStepIndex > 2, current: currentStepIndex === 2 }">3. 施压调度</li>
+          <li :class="{ current: currentStepIndex === 3 }">4. 恢复对照</li>
+        </ol>
+      </div>
+
       <div v-if="sampling" class="sampling">
         <progress :value="sampledSeconds" :max="experiment.window_seconds" aria-label="当前阶段采样进度"></progress>
-        <span>{{ sampledSeconds }} / {{ experiment.window_seconds }} 秒</span>
+        <span>采样进度 {{ sampledSeconds }} / {{ experiment.window_seconds }} 秒</span>
       </div>
+
       <form v-if="showIntent" class="intent-form" @submit.prevent="analyzeIntent">
-        <label for="scheduling-intent">调度意图</label>
+        <label for="scheduling-intent">告诉 Agent 你的调度意图</label>
         <div class="intent-entry">
-          <input id="scheduling-intent" v-model="intentText" type="text" maxlength="300"
-            placeholder="例如 保存必须准时，界面尽量流畅" :disabled="busy || trialRunning" @input="clearProposal">
+          <input
+            id="scheduling-intent"
+            v-model="intentText"
+            type="text"
+            maxlength="300"
+            placeholder="例如：保存必须准时，界面尽量流畅"
+            :disabled="Boolean(busy) || trialRunning"
+            @input="clearProposal"
+          >
           <button type="submit" :disabled="!canAnalyze">分析意图</button>
         </div>
+        <div class="intent-presets" aria-label="常用调度意图快捷填入">
+          <span class="preset-label">试试：</span>
+          <button
+            v-for="preset in intentPresets"
+            :key="preset"
+            type="button"
+            class="preset-chip"
+            :disabled="Boolean(busy) || trialRunning"
+            @click="applyPreset(preset)"
+          >
+            {{ preset }}
+          </button>
+        </div>
       </form>
+
       <div class="controls">
         <template v-if="!experiment">
-          <button class="secondary" :disabled="busy || !connected" @click="action('start')">启动模拟</button>
+          <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('start')">启动模拟实验</button>
         </template>
         <template v-else>
           <template v-if="!requiredTaskExited">
             <template v-if="experiment.phase === 'idle'">
-              <button class="secondary" :disabled="busy || !connected || !samplesReady || trialRunning"
-                @click="action('pressure', { workers: pressureWorkers })">开始施压</button>
+              <button
+                class="primary-alt"
+                :disabled="Boolean(busy) || !connected || !samplesReady || trialRunning"
+                @click="action('pressure', { workers: pressureWorkers })"
+              >
+                开始后台施压（{{ pressureWorkers }} 进程）
+              </button>
             </template>
             <template v-else-if="experiment.phase === 'pressure'">
-              <button class="quiet" :disabled="busy || !connected" @click="action('release')">解除压力</button>
+              <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('release')">解除后台压力</button>
             </template>
           </template>
-          <button :class="{ quiet: !requiredTaskExited && experiment.phase !== 'recovery' }"
-            :disabled="busy || !connected" @click="action('stop')">结束实验</button>
+          <button
+            class="quiet"
+            :disabled="Boolean(busy) || !connected"
+            @click="action('stop')"
+          >
+            结束实验
+          </button>
         </template>
+
+        <details v-if="experiment?.phase === 'idle' && !requiredTaskExited" class="pressure-setting">
+          <summary>压力设置</summary>
+          <label>后台负载
+            <select v-model="pressureWorkers" :disabled="Boolean(busy) || !connected">
+              <option :value="6">高压（6 个进程）</option>
+              <option :value="3">标准（3 个进程）</option>
+            </select>
+          </label>
+        </details>
       </div>
-      <p v-if="busy && busy !== 'preview'" role="status">{{ pending[busy] }}</p>
+
+      <p v-if="busy && busy !== 'preview'" role="status" class="busy-msg">{{ pending[busy] }}</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
-      <details v-if="experiment?.phase === 'idle' && !requiredTaskExited" class="more">
-        <summary>压力设置</summary>
-        <label>后台负载
-          <select v-model="pressureWorkers" :disabled="busy || !connected">
-            <option :value="6">高压（6 个进程）</option>
-            <option :value="3">标准（3 个进程）</option>
-          </select>
-        </label>
-      </details>
     </section>
 
+    <!-- Metrics, Agent Analysis, Trial & Comparison -->
     <section v-show="experiment || summary || proposal || busy === 'preview' || previewError" class="panel" aria-labelledby="metrics-title">
-      <h2 id="metrics-title">{{ summary ? '本轮结果' : experiment ? '实验指标' : '系统观察' }}</h2>
+      <h2 id="metrics-title">{{ summary ? '本轮实验结果' : experiment ? '实时实验指标' : '系统观察分析' }}</h2>
+
       <dl v-if="experiment" class="metrics">
         <div class="foreground-metric" :style="{ '--response-color': experiment.foreground_response?.color }">
           <dt>前台延迟（P95）</dt>
           <dd>{{ formatMetric(experiment.foreground_p95_ms, 'ms', '采样中') }}</dd>
-          <span v-if="experiment.foreground_response && experiment.foreground_p95_ms != null" class="response-label"
-            title="按本轮无压力基线评估，延迟持续变化时才换色">{{ experiment.foreground_response.label }}</span>
+          <span
+            v-if="experiment.foreground_response && experiment.foreground_p95_ms != null"
+            class="response-label"
+            title="按本轮无压力基线评估，延迟持续变化时才换色"
+          >
+            {{ experiment.foreground_response.label }}
+          </span>
         </div>
-        <div><dt>后台吞吐量</dt><dd>{{ formatMetric(experiment.background_tasks_per_second, '任务/秒', '采样中') }}</dd></div>
-        <div><dt>定时任务超时</dt><dd :class="{ missed: experiment.periodic_misses > 0 }">{{ formatMisses(experiment, '采样中') }}</dd></div>
+        <div>
+          <dt>后台吞吐量</dt>
+          <dd>{{ formatMetric(experiment.background_tasks_per_second, '任务/秒', '采样中') }}</dd>
+        </div>
+        <div>
+          <dt>定时任务超时</dt>
+          <dd :class="{ missed: experiment.periodic_misses > 0 }">{{ formatMisses(experiment, '采样中') }}</dd>
+        </div>
       </dl>
-      <section v-if="proposal || busy === 'preview' || previewError"
-        class="strategy" aria-labelledby="strategy-title">
+
+      <section v-if="proposal || busy === 'preview' || previewError" class="strategy" aria-labelledby="strategy-title">
         <div class="strategy-header">
-          <h3 id="strategy-title">Agent 分析</h3>
-          <span v-if="proposal" class="note">{{ agents[proposal.engine] }}</span>
+          <h3 id="strategy-title">Agent 调度分析</h3>
+          <span v-if="proposal" class="engine-badge">{{ agents[proposal.engine] }}</span>
         </div>
         <p v-if="previewError" role="alert" class="error">{{ previewError }}</p>
         <div role="status" aria-atomic="true" class="strategy-result">
           <p v-if="busy === 'preview'" class="note">{{ pending.preview }}</p>
           <template v-else-if="proposal">
-            <p v-if="proposal.intent?.summary" class="strategy-decision"><strong>理解为</strong> {{ proposal.intent.summary }}</p>
+            <p v-if="proposal.intent?.summary" class="strategy-decision"><strong>意图理解：</strong>{{ proposal.intent.summary }}</p>
             <p v-if="proposal.clarification">{{ proposal.clarification }}</p>
             <template v-else>
               <p v-if="proposal.evidence.phase !== 'system'" class="strategy-decision"><strong>{{ decisions[proposal.decision] }}</strong></p>
@@ -367,18 +473,19 @@ onUnmounted(() => {
               {{ proposal.evidence.busy_cores }} / {{ proposal.evidence.logical_cpus }} 个核心负载达到 85%。
             </p>
             <p v-else-if="!proposal.clarification" class="note">
-              分析时，前台 P95 {{ formatMetric(proposal.evidence.foreground_p95_ms, 'ms') }}（较基线 {{ formatChange(proposal.evidence) }}），
+              分析时：前台 P95 {{ formatMetric(proposal.evidence.foreground_p95_ms, 'ms') }}（较基线 {{ formatChange(proposal.evidence) }}），
               后台 {{ formatMetric(proposal.evidence.background_tasks_per_second, '任务/秒') }}，定时任务超时 {{ formatMisses(proposal.evidence) }}。
             </p>
           </template>
         </div>
         <div v-if="canTrial" class="strategy-options">
-          <button :disabled="busy || !connected" @click="runTrial">试跑策略</button>
+          <button :disabled="Boolean(busy) || !connected" @click="runTrial">试跑该策略</button>
         </div>
       </section>
+
       <section v-if="trial" class="comparison" aria-labelledby="trial-title">
-        <h3 id="trial-title" ref="trialTitle" tabindex="-1">策略试跑</h3>
-        <p v-if="trialRunning" role="status">正在采样，约 5 秒后恢复优先级。</p>
+        <h3 id="trial-title" ref="trialTitle" tabindex="-1">策略试跑结果</h3>
+        <p v-if="trialRunning" role="status">正在采样验证，约 5 秒后自动恢复优先级…</p>
         <p v-else-if="trial.report" role="status" class="trial-verdict">{{ trial.report.summary }}</p>
         <p v-else-if="trial.restored" role="status">{{ restoredTrialMessages[trial.status] }}</p>
         <p v-if="trial.intent?.summary && trial.analysis_id !== proposal?.analysis_id" class="note">
@@ -389,10 +496,10 @@ onUnmounted(() => {
             {{ item.role === 'periodic' ? '定时任务' : `${item.count} 个后台进程` }} · {{ priorityLabels[item.before] ?? item.before }} → {{ priorityLabels[item.after] ?? item.after }}
           </li>
         </ul>
-        <p v-if="!trialRunning && trial.restored === false" role="alert" class="error">部分优先级未恢复。请结束实验清理负载。</p>
-        <p v-if="!trialRunning && trial.restored && trial.report" class="note">已恢复优先级。</p>
+        <p v-if="!trialRunning && trial.restored === false" role="alert" class="error">部分优先级未恢复，请结束实验清理负载。</p>
+        <p v-if="!trialRunning && trial.restored && trial.report" class="note">已自动恢复原始优先级。</p>
         <details v-if="trial.after || trial.report?.checks?.length" class="more">
-          <summary>验证详情</summary>
+          <summary>查看验证详情</summary>
           <ul v-if="trial.report?.checks?.length" class="trial-checks">
             <li v-for="check in trial.report.checks" :key="check.label">
               {{ check.label }} · {{ checkLabels[check.status] }}
@@ -410,6 +517,7 @@ onUnmounted(() => {
           </div>
         </details>
       </section>
+
       <section v-if="comparison" class="comparison" aria-labelledby="comparison-title">
         <h3 id="comparison-title">三阶段对照</h3>
         <div class="table-scroll">
@@ -428,105 +536,562 @@ onUnmounted(() => {
           </table>
         </div>
         <p v-if="metricsSource?.periodic_deadline_ms" class="note">
-          定时任务每 {{ metricsSource.periodic_interval_seconds }} 秒触发一次，截止时间为 {{ metricsSource.periodic_deadline_ms }} ms。数值为超时次数 / 已到期次数。
+          定时任务每 {{ metricsSource.periodic_interval_seconds }} 秒触发一次，截止时间为 {{ metricsSource.periodic_deadline_ms }} ms。数值为「超时次数 / 已到期次数」。
         </p>
       </section>
+
       <p v-if="summary?.preview" class="summary-preview">
         最近预览 · {{ decisions[summary.preview.decision] }}。{{ summary.preview.clarification || summary.preview.reason }}
       </p>
+
       <details v-show="experiment || summary" class="more">
-        <summary>趋势详情</summary>
+        <summary>指标趋势图</summary>
         <p v-if="experiment && experiment.foreground_p95_ms != null" class="note">
           前台完成速率 {{ formatMetric(experiment.foreground_tasks_per_second, '任务/秒') }}。P95 表示约 95% 的任务在该耗时以内完成。
         </p>
-        <div ref="timeline" class="timeline" role="img" aria-label="前台 P95 延迟与后台吞吐量时间线，当前数值及基线对比见上方指标。"></div>
+        <div ref="timeline" class="timeline" role="img" aria-label="前台 P95 延迟与后台吞吐量时间线"></div>
       </details>
     </section>
 
+    <!-- Collapsible Raw Experiment Process Table -->
     <details v-if="experiment" class="panel more">
-      <summary>进程详情</summary>
+      <summary>实验进程明细表（{{ experiment.processes.length }} 个受管进程）</summary>
       <div class="table-scroll">
         <table>
-          <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>CPU</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
+          <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>单核 CPU</th><th>整机 CPU</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
           <tbody>
-            <tr v-for="row in experiment.processes" :key="`${row.pid}-${row.created_at}`"
-              :class="{ target: row.running && targets.get(row.pid)?.created_at === row.created_at }">
-              <td>{{ processRoles[row.role] ?? row.role }}</td><td>{{ row.name }}</td><td>{{ row.pid }}</td>
-              <td>{{ new Date(row.created_at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 }) }}</td><td>{{ row.core }}</td>
+            <tr
+              v-for="row in experiment.processes"
+              :key="`${row.pid}-${row.created_at}`"
+              :class="{ target: row.running && targets.get(row.pid)?.created_at === row.created_at }"
+            >
+              <td>{{ processRoles[row.role] ?? row.role }}</td>
+              <td>{{ row.name }}</td>
+              <td>{{ row.pid }}</td>
+              <td>{{ new Date(row.created_at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 }) }}</td>
+              <td>{{ row.core }}</td>
               <td>{{ row.cpu_percent == null ? '—' : `${row.cpu_percent.toFixed(1)}%` }}</td>
-              <td>{{ row.original_priority }}</td><td>{{ row.priority ?? '—' }}</td>
+              <td>{{ row.cpu_percent == null || !processSnapshot?.logical_cpus ? '—' : `${(row.cpu_percent / processSnapshot.logical_cpus).toFixed(1)}%` }}</td>
+              <td>{{ row.original_priority }}</td>
+              <td>{{ row.priority ?? '—' }}</td>
               <td>{{ row.running && targets.get(row.pid)?.created_at === row.created_at ? targets.get(row.pid).suggested_priority : '—' }}</td>
               <td>{{ row.running ? '运行中' : '已退出' }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="note">进程 CPU 占用按单核满载 100% 显示。</p>
+      <p class="note">同时展示单核满载（100%）与整机归一化（÷ {{ processSnapshot?.logical_cpus ?? '—' }} 逻辑核心）两种 CPU 口径，与上方「实时进程空间」完全对齐。</p>
     </details>
   </main>
 </template>
 
 <style>
-:root { font-family: system-ui, 'Microsoft YaHei', sans-serif; color: #192433; background: #f1f5f5; }
-body { margin: 0; }
-main { width: min(1120px, calc(100% - 40px)); margin: 36px auto; }
-header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-h1 { margin: 0; font-size: clamp(1.65rem, 4vw, 2.35rem); }
-h2 { margin: 0 0 14px; font-size: 1.15rem; }
-h3 { margin: 0; font-size: 1.05rem; }
-p { color: #4b596b; margin: 8px 0; }
-.status { border-radius: 18px; padding: 7px 12px; background: #eceff2; color: #4b596b; }
-.status.online { background: #d9f4eb; color: #075f51; }
-.workflow h2 { margin-bottom: 6px; }
-.intent-form { margin-top: 14px; }
-.intent-form label { display: block; margin-bottom: 6px; font-weight: 600; }
-.intent-entry { display: flex; flex-wrap: wrap; gap: 8px; }
-.intent-entry input { flex: 1 1 18rem; min-width: 0; }
-.controls { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-button, select, input { box-sizing: border-box; font: inherit; min-height: 40px; padding: 8px 12px; border: 1px solid #cbd5df; border-radius: 7px; }
-button { background: #087565; color: white; border-color: #087565; cursor: pointer; }
-button.secondary, select, input { background: #fff; color: #253244; border-color: #cbd5df; }
-button.quiet:enabled { background: transparent; border-color: transparent; color: #4b596b; text-decoration: underline; text-underline-offset: 3px; }
-button:disabled, select:disabled, input:disabled { background: #edf1f2; color: #4b596b; border-color: #dce5e7; cursor: default; }
-:focus-visible { outline: 2px solid #435bd0; outline-offset: 3px; }
-.sampling { display: flex; align-items: center; gap: 10px; margin-top: 12px; color: #4b596b; font-variant-numeric: tabular-nums; }
-.sampling progress { width: min(14rem, 60%); accent-color: #087565; }
-.error { color: #a91b38; }
-.panel { margin-bottom: 16px; padding: 20px; border: 1px solid #dce5e7; border-radius: 12px; background: white; }
-.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 10px; margin: 0; }
-.metrics div { display: grid; align-content: start; gap: 6px; padding: 13px; border-radius: 8px; background: #f3f7f7; }
-.metrics dt, .note { font-size: .87rem; color: #4b596b; }
-.metrics dd { margin: 0; font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
-.metrics .foreground-metric { border-inline-start: 4px solid var(--response-color, #dce5e7); transition: border-color .2s ease; }
-.response-label { display: flex; align-items: center; gap: 6px; color: #4b596b; font-size: .87rem; }
-.response-label::before { content: ''; width: .65rem; height: .65rem; border-radius: 50%; background: var(--response-color); transition: background .2s ease; }
-@media (prefers-reduced-motion: reduce) {
-  .metrics .foreground-metric, .response-label::before { transition: none; }
+:root {
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: #111827;
+  background: #f4f6f9;
 }
-.comparison { margin-top: 16px; }
-.comparison tbody th { font-weight: 600; }
-.comparison td { font-variant-numeric: tabular-nums; }
-.missed { color: #a91b38; font-weight: 700; }
-.more { margin-top: 12px; }
-.more > summary { color: #4b596b; cursor: pointer; font-weight: 600; }
-.more > label { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
-.strategy { margin-top: 14px; padding: 14px; border: 1px solid #dce5e7; border-radius: 8px; background: #f7faf9; }
-.strategy-header { display: flex; align-items: baseline; gap: 10px; }
-.strategy-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.strategy-result p { margin-bottom: 0; }
-.strategy-decision strong { color: #192433; }
-.trial-verdict { color: #192433; font-weight: 600; }
-.trial-actions, .trial-checks { margin: 8px 0; padding-inline-start: 1.4rem; }
-.summary-preview { margin-top: 12px; }
-.timeline { height: 315px; margin-top: 12px; }
-.table-scroll { overflow: auto; }
-table { width: 100%; border-collapse: collapse; white-space: nowrap; }
-th, td { text-align: left; padding: 9px; border-bottom: 1px solid #e5ebec; }
-th { color: #435266; font-size: .85rem; }
-.target { background: #e5f7ee; }
-@media (max-width: 560px) {
-  main { width: calc(100% - 24px); margin: 20px auto; }
-  .panel { padding: 14px; }
-  .timeline { height: 260px; }
+
+body {
+  margin: 0;
+}
+
+main {
+  width: min(1060px, calc(100% - 36px));
+  margin: 28px auto 48px;
+}
+
+.top-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(1.5rem, 3.5vw, 1.95rem);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+}
+
+.brand-tag {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #0f766e;
+  background: #e6f7f5;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.subtitle {
+  margin: 6px 0 0;
+  color: #64748b;
+  font-size: 0.92rem;
+}
+
+h2 {
+  margin: 0 0 12px;
+  font-size: 1.15rem;
+  color: #111827;
+}
+
+h3 {
+  margin: 0;
+  font-size: 1.02rem;
+  color: #1e293b;
+}
+
+p {
+  color: #475569;
+  margin: 8px 0;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.status.online {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.panel {
+  margin-bottom: 16px;
+  padding: 20px 24px;
+  border: 1px solid #e4e9ee;
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+}
+
+.workflow-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.workflow h2 {
+  margin-bottom: 4px;
+}
+
+.stage-hint {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #64748b;
+}
+
+.stepper {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.stepper li {
+  font-size: 0.78rem;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-weight: 500;
+}
+
+.stepper li.current {
+  background: #111827;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.stepper li.done {
+  background: #e6f7f5;
+  color: #0f766e;
+}
+
+.intent-form {
+  margin-top: 16px;
+}
+
+.intent-form label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.intent-entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.intent-entry input {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.intent-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.preset-label {
+  font-size: 0.8rem;
+  color: #94a3b8;
+}
+
+.preset-chip {
+  min-height: 28px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.preset-chip:hover:enabled {
+  border-color: #94a3b8;
+  background: #ffffff;
+  color: #111827;
+}
+
+.controls {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+button,
+select,
+input {
+  box-sizing: border-box;
+  font: inherit;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+}
+
+button {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+
+button:hover:enabled {
+  filter: brightness(0.95);
+}
+
+button.primary-alt {
+  background: #111827;
+  border-color: #111827;
+  color: #ffffff;
+}
+
+button.secondary,
+select,
+input {
+  background: #ffffff;
+  color: #1e293b;
+  border-color: #cbd5e1;
+}
+
+button.quiet:enabled {
+  background: transparent;
+  border-color: #e2e8f0;
+  color: #64748b;
+  font-weight: 500;
+}
+
+button.quiet:hover:enabled {
+  color: #dc2626;
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+button:disabled,
+select:disabled,
+input:disabled {
+  background: #f1f5f9;
+  color: #94a3b8;
+  border-color: #e2e8f0;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.pressure-setting {
+  margin-left: auto;
+  font-size: 0.86rem;
+  color: #64748b;
+}
+
+.pressure-setting summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.pressure-setting label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.sampling {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 0.86rem;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.sampling progress {
+  width: min(14rem, 60%);
+  accent-color: #0f766e;
+}
+
+.busy-msg {
+  font-size: 0.88rem;
+  color: #0f766e;
+  font-weight: 500;
+}
+
+.error {
+  color: #be123c;
+  font-weight: 500;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.metrics div {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1px solid #edf1f5;
+}
+
+.metrics dt,
+.note {
+  font-size: 0.85rem;
+  color: #64748b;
+}
+
+.metrics dd {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics .foreground-metric {
+  border-inline-start: 4px solid var(--response-color, #cbd5e1);
+  transition: border-color 0.2s ease;
+}
+
+.response-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #475569;
+  font-size: 0.84rem;
+}
+
+.response-label::before {
+  content: '';
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--response-color);
+  transition: background 0.2s ease;
+}
+
+.strategy {
+  margin-top: 16px;
+  padding: 16px 18px;
+  border: 1px solid #dceee9;
+  border-radius: 12px;
+  background: #f6fbfa;
+}
+
+.strategy-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.engine-badge {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #0f766e;
+  background: #ffffff;
+  border: 1px solid #cceae4;
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+
+.strategy-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.strategy-result p {
+  margin-bottom: 0;
+}
+
+.strategy-decision strong {
+  color: #0f172a;
+}
+
+.comparison {
+  margin-top: 18px;
+}
+
+.comparison tbody th {
+  font-weight: 600;
+}
+
+.comparison td {
+  font-variant-numeric: tabular-nums;
+}
+
+.missed {
+  color: #be123c;
+  font-weight: 700;
+}
+
+.more {
+  margin-top: 14px;
+}
+
+.more > summary {
+  color: #475569;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.trial-verdict {
+  color: #111827;
+  font-weight: 600;
+}
+
+.trial-actions,
+.trial-checks {
+  margin: 8px 0;
+  padding-inline-start: 1.4rem;
+}
+
+.summary-preview {
+  margin-top: 12px;
+}
+
+.timeline {
+  height: 300px;
+  margin-top: 12px;
+}
+
+.table-scroll {
+  overflow: auto;
+  margin-top: 8px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  white-space: nowrap;
+  font-size: 0.88rem;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 10px;
+  border-bottom: 1px solid #edf1f5;
+}
+
+th {
+  color: #475569;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.target {
+  background: #ecfdf5;
+}
+
+@media (max-width: 640px) {
+  main {
+    width: calc(100% - 20px);
+    margin: 18px auto 32px;
+  }
+  .panel {
+    padding: 16px;
+  }
+  .timeline {
+    height: 250px;
+  }
+  .pressure-setting {
+    margin-left: 0;
+  }
 }
 </style>
