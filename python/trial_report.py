@@ -79,3 +79,26 @@ def summarize_trial(intent, before, after):
                        f"{after['periodic_misses']}/{after['periodic_tasks']}")
     measured = "，".join(change for change in changes if change is not None)
     return {"status": status, "summary": summary + (measured + "。" if measured else ""), "checks": checks}
+
+
+def evaluate_gain(before, after):
+    """按竞争基线比较，使用未舍入的差值判定边界。"""
+    def reduction(key):
+        base, actual = before.get(key), after.get(key)
+        if not base or base < 0 or actual is None or actual < 0:
+            return None
+        return (base - actual) * 100 / base
+
+    gain = reduction("foreground_p95_ms")
+    loss = reduction("background_tasks_per_second")
+    reasons = []
+    if any(sample.get("foreground_samples", 0) < 20 for sample in (before, after)):
+        reasons.append("竞争或调度阶段前台样本不足 20 个")
+    if gain is None or loss is None:
+        reasons.append("缺少有效样本或基准为零")
+    else:
+        if gain < 20 - 1e-9:
+            reasons.append("前台改善不足 20%")
+        if loss > 15 + 1e-9:
+            reasons.append("后台吞吐损失超过 15%")
+    return {"gain": gain, "loss": loss, "keep": not reasons, "reason": "，".join(reasons) or "两项指标均达标"}

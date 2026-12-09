@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
+import CoreHeatmap from './CoreHeatmap.vue'
 
 const props = defineProps({
   processSnapshot: { type: Object, default: null },
@@ -152,7 +153,7 @@ const rawProcesses = computed(() => {
       ...row,
       cpu_percent: row.cpu_percent == null ? 0 : Math.round((row.cpu_percent / logical) * 10) / 10,
       core_cpu_percent: row.cpu_percent ?? 0,
-      memory_mb: null,
+      memory_mb: row.memory_mb,
       is_experiment: true,
     }))
   }
@@ -395,8 +396,8 @@ function formatCpu(val) {
 
 function formatMemory(mb) {
   if (mb == null) return '—'
-  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`
-  return `${Math.round(mb)} MB`
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GiB`
+  return `${Math.round(mb)} MiB`
 }
 
 function formatPriority(label) {
@@ -439,8 +440,8 @@ function roleStyle(role) {
       </div>
 
       <div class="ps-status-right">
-        <span v-if="processSnapshot" class="sys-chip" title="本机实时总 CPU 与内存使用率">
-          总 CPU {{ processSnapshot.system_cpu_percent }}% · 内存 {{ processSnapshot.system_memory_percent }}%
+        <span v-if="processSnapshot" class="sys-chip" title="本机实时总 CPU 使用率">
+          总 CPU {{ processSnapshot.system_cpu_percent }}%
         </span>
         <span class="live-badge" :class="{ offline: !connected }">
           <span class="live-dot"></span>
@@ -448,6 +449,23 @@ function roleStyle(role) {
         </span>
       </div>
     </div>
+
+    <div v-if="processSnapshot" class="memory-overview">
+      <strong>物理内存 {{ processSnapshot.system_memory_percent }}%</strong>
+      <progress :value="processSnapshot.system_memory_percent" max="100" aria-label="物理内存使用率"></progress>
+      <template v-if="processSnapshot.memory_total_mb != null && processSnapshot.memory_available_mb != null">
+        <span>已用 {{ formatMemory(processSnapshot.memory_total_mb - processSnapshot.memory_available_mb) }}</span>
+        <span>可用 {{ formatMemory(processSnapshot.memory_available_mb) }}</span>
+        <span>总计 {{ formatMemory(processSnapshot.memory_total_mb) }}</span>
+      </template>
+    </div>
+
+    <CoreHeatmap
+      v-if="processSnapshot?.core_cpu_percents?.length"
+      :loads="processSnapshot.core_cpu_percents"
+      :bound-core="experiment?.core"
+      :connected="connected"
+    />
 
     <!-- Filter & CPU threshold constraint toolbar -->
     <div class="ps-toolbar">
@@ -718,6 +736,27 @@ function roleStyle(role) {
   border: 1px solid #e4e9ee;
   background: #ffffff;
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04);
+}
+
+.memory-overview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  background: #f1f5f9;
+  border-radius: 10px;
+  color: #334155;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-overview progress {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 10px;
+  accent-color: #0d9488;
 }
 
 .ps-header {

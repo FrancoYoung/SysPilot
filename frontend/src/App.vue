@@ -4,10 +4,14 @@ import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } f
 import { init, use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import ExperimentHistory from './components/ExperimentHistory.vue'
+import DecisionFlow from './components/DecisionFlow.vue'
 import ProcessSpace from './components/ProcessSpace.vue'
 
 use([LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer])
 
+const archivePanel = ref(null)
+const archiveRevision = ref(0)
 const experiment = ref(null)
 const processSnapshot = ref(null)
 const intentText = ref('')
@@ -51,16 +55,19 @@ const restoredTrialMessages = {
   failed: '试跑未取得可对照的数据，已恢复优先级。',
 }
 const pending = {
-  start: '正在启动实验…', pressure: '正在启动后台压力…',
+  auto: '正在启动单核自动对照…', start: '正在启动实验…', pressure: '正在启动后台压力…',
   release: '正在解除后台压力…', preview: 'Agent 正在分析…', trial: '正在应用试跑策略…', stop: '正在停止负载…',
 }
 const agents = { deepseek: 'DeepSeek', langgraph: 'LangGraph 本地规则', rules: '本地规则' }
 const comparisonStages = { baseline: '无压力基线', pressure: '后台施压', recovery: '解除压力后' }
-const phaseMarkers = { pressure: '开始施压', recovery: '解除压力' }
+const autoStages = { idle: '无压力参考', pressure: '竞争基线', adjusted: '调度后', rollback: '同压力回滚后' }
+const automatic = computed(() => experiment.value?.auto ?? summary.value?.auto)
+const phaseMarkers = { adjusted: '降低优先级', rollback: '恢复优先级', pressure: '开始施压', recovery: '解除压力' }
 const processRoles = { foreground: '前台动画', background: '后台批处理', periodic: '定时任务' }
 
+const memory = computed(() => lastPreview.value?.memory ?? (lastPreview.value ? null : automatic.value?.memory))
 const proposal = computed(() => lastPreview.value)
-const trial = computed(() => experiment.value?.trial ?? summary.value?.trial)
+const trial = computed(() => automatic.value ? null : experiment.value?.trial ?? summary.value?.trial)
 const trialRunning = computed(() => trial.value?.status === 'running')
 const canTrial = computed(() => proposal.value?.analysis_id && proposal.value.intent && !proposal.value.clarification
   && proposal.value.targets.length && samplesReady.value
@@ -78,7 +85,7 @@ const metricsSource = computed(() => experiment.value ?? summary.value)
 const requiredTaskExited = computed(() => experiment.value?.processes.some(row => row.role !== 'background' && !row.running))
 const sampling = computed(() => experiment.value && !experiment.value.window_ready && !requiredTaskExited.value)
 const samplesReady = computed(() => experiment.value?.foreground_p95_ms != null && experiment.value?.periodic_tasks != null)
-const showIntent = computed(() => !requiredTaskExited.value && experiment.value?.phase !== 'recovery')
+const showIntent = computed(() => !experiment.value?.auto && !requiredTaskExited.value && experiment.value?.phase !== 'recovery')
 const canAnalyze = computed(() => showIntent.value && connected.value && !busy.value && !trialRunning.value
   && Boolean(intentText.value.trim()) && (experiment.value?.phase !== 'pressure' || samplesReady.value))
 const sampledSeconds = computed(() => {
@@ -90,13 +97,14 @@ const sampledSeconds = computed(() => {
 const currentStepIndex = computed(() => {
   if (!experiment.value) return 0
   if (experiment.value.phase === 'idle') return 1
-  if (experiment.value.phase === 'pressure') return 2
+  if (['pressure', 'adjusted', 'kept'].includes(experiment.value.phase)) return 2
   return 3
 })
 
 const stage = computed(() => {
   const round = experiment.value
   if (!round) return summary.value ? '本轮实验已结束' : 'CPU 调度分析'
+  if (round.auto) return '前台优先 · 自动对照'
   if (requiredTaskExited.value) return '实验任务已退出'
   if (round.phase === 'idle') {
     return samplesReady.value ? '基线采样完成' : '正在采集基线'
@@ -108,6 +116,7 @@ const stage = computed(() => {
 const stageHint = computed(() => {
   const round = experiment.value
   if (!connected.value) return '等待实验服务连接。请确认启动脚本仍在运行。'
+  if (round?.auto) return round.auto.message
   if (!round) {
     if (!summary.value) return '可直接观察下方本机实时进程空间，或输入一句话分析负载、启动模拟验证调度策略。'
     return '负载已停止，下方保留本轮实验结果。'
@@ -171,18 +180,32 @@ async function request(path, body) {
 async function fetchProcesses() {
   try {
     const res = await fetch('/api/processes')
-    if (res.ok) {
-      processSnapshot.value = await res.json()
-    }
+    processSnapshot.value = res.ok ? await res.json() : null
   } catch {
-    // Keep last snapshot on transient errors
+    processSnapshot.value = null
   }
 }
 
-function update(snapshot) {
+function confirmAuto() {
+  if (window.confirm('仅使用 1 个逻辑核心、2 个后台进程，施压最多 15 秒。若前台 P95 升高至少 20%，允许将这两个进程从普通降为低于普通。改善至少 20% 且吞吐损失不超过 15% 时保留 2 秒，否则立即恢复。随后同压力复测并停止。是否开始？')) {
+    action('auto')
+  }
+}
+
+async function finishedAuto(snapshot) {
+  const round = experiment.value
+  if (snapshot || !round?.auto) return null
+  const report = await request('/auto-result', {})
+  return report?.id === round.id ? report : { ...round.auto, message: '实验已结束，未取得最终结果。' }
+}
+
+function update(snapshot, report = null) {
   const previous = experiment.value
+  if ((!snapshot && previous) || (snapshot?.trial?.saved && snapshot.trial.analysis_id !== previous?.trial?.analysis_id)
+    || (snapshot?.trial?.saved && !previous?.trial?.saved)) archiveRevision.value++
   if (!snapshot && previous) {
     summary.value = {
+      auto: report,
       periodic_interval_seconds: previous.periodic_interval_seconds,
       periodic_deadline_ms: previous.periodic_deadline_ms,
       comparison: {
@@ -235,7 +258,9 @@ async function poll() {
   try {
     const [result] = await Promise.all([request(''), fetchProcesses()])
     if (currentRevision !== revision) return
-    update(result)
+    const report = await finishedAuto(result)
+    if (currentRevision !== revision) return
+    update(result, report)
     connected.value = true
   } catch {
     if (currentRevision === revision) connected.value = false
@@ -259,7 +284,7 @@ async function action(name, body = {}) {
     if (name === 'preview') {
       if (result.evidence.id === experiment.value?.id && body.intent === intentText.value.trim()) lastPreview.value = result
     } else {
-      update(result)
+      update(result, await finishedAuto(result))
       await fetchProcesses()
       await nextTick()
       if (name === 'trial') trialTitle.value?.focus()
@@ -384,10 +409,11 @@ onUnmounted(() => {
 
       <div class="controls">
         <template v-if="!experiment">
+          <button :disabled="Boolean(busy) || !connected" @click="confirmAuto">一键自动对照（单核）</button>
           <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('start')">启动模拟实验</button>
         </template>
         <template v-else>
-          <template v-if="!requiredTaskExited">
+          <template v-if="!experiment.auto && !requiredTaskExited">
             <template v-if="experiment.phase === 'idle'">
               <button
                 class="primary-alt"
@@ -406,11 +432,11 @@ onUnmounted(() => {
             :disabled="Boolean(busy) || !connected"
             @click="action('stop')"
           >
-            结束实验
+            {{ experiment.auto ? '紧急停止并恢复' : '结束实验' }}
           </button>
         </template>
 
-        <details v-if="experiment?.phase === 'idle' && !requiredTaskExited" class="pressure-setting">
+        <details v-if="!experiment?.auto && experiment?.phase === 'idle' && !requiredTaskExited" class="pressure-setting">
           <summary>压力设置</summary>
           <label>后台负载
             <select v-model="pressureWorkers" :disabled="Boolean(busy) || !connected">
@@ -424,6 +450,31 @@ onUnmounted(() => {
       <p v-if="busy && busy !== 'preview'" role="status" class="busy-msg">{{ pending[busy] }}</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
     </section>
+
+    <DecisionFlow
+      :round="experiment"
+      :auto="proposal || busy === 'preview' || previewError ? null : automatic"
+      :plan="proposal ?? (!previewError && !busy ? summary?.preview : null)"
+      :trial="trial"
+      :busy="busy"
+      :error="previewError || error"
+      :connected="connected"
+      :engines="agents"
+      :priorities="priorityLabels"
+      :decisions="decisions"
+    />
+
+    <section v-if="memory" class="panel" aria-label="策略记忆">
+      <h2>策略记忆 · 相似实验</h2>
+      <p v-if="memory.count">
+        {{ memory.count }} 次相似试验中有 {{ memory.passed }} 次达标。
+        前台 P95 改善中位数 {{ memory.gain.toFixed(1) }}%，后台吞吐损失中位数 {{ memory.loss.toFixed(1) }}%。
+      </p>
+      <p>{{ memory.message }}</p>
+      <p class="note">从最近 100 条记录中匹配相同模式、目标、动作、后台进程数和窗口，调整前 P95 与吞吐量各相差不超过 25%。仅供参考。</p>
+      <a v-if="memory.reference" href="#experiment-history" @click="archivePanel.search(memory.reference)">查看最近匹配实验 · {{ memory.reference.slice(0, 8) }}</a>
+    </section>
+    <p v-if="automatic?.saved === false || trial?.saved === false" role="alert" class="error">本轮记录写入失败，请检查本地存储空间和权限。</p>
 
     <!-- Metrics, Agent Analysis, Trial & Comparison -->
     <section v-show="experiment || summary || proposal || busy === 'preview' || previewError" class="panel" aria-labelledby="metrics-title">
@@ -519,18 +570,29 @@ onUnmounted(() => {
       </section>
 
       <section v-if="comparison" class="comparison" aria-labelledby="comparison-title">
-        <h3 id="comparison-title">三阶段对照</h3>
+        <h3 id="comparison-title">{{ automatic ? '前台优先 · 同压力对照' : '三阶段对照' }}</h3>
+        <template v-if="automatic">
+          <p role="status">{{ automatic.message }}</p>
+          <p v-if="automatic.pids" class="note">后台 PID {{ automatic.pids.join('、') }} · 普通 → 低于普通</p>
+          <p v-if="automatic.verdict" class="trial-verdict">
+            前台 P95 改善 {{ automatic.verdict.gain == null ? '无法计算' : automatic.verdict.gain.toFixed(2) + '%' }} ·
+            后台吞吐损失 {{ automatic.verdict.loss == null ? '无法计算' : automatic.verdict.loss.toFixed(2) + '%' }}。
+            {{ automatic.verdict.reason }}
+          </p>
+          <p class="note">每阶段采样 3 秒。竞争和调度阶段前台样本各需至少 20 个。以竞争基线为准，改善 ≥ 20% 且损失 ≤ 15% 才短时保留。负损失表示吞吐量提高。</p>
+        </template>
         <div class="table-scroll">
           <table aria-labelledby="comparison-title">
             <thead>
-              <tr><th>阶段</th><th>前台 P95</th><th>后台吞吐量</th><th>定时任务超时</th></tr>
+              <tr><th>阶段</th><th v-if="automatic">前台样本</th><th>前台 P95</th><th>后台吞吐量</th><th>定时任务超时</th></tr>
             </thead>
             <tbody>
-              <tr v-for="(label, key) in comparisonStages" :key="key">
+              <tr v-for="(label, key) in (automatic ? autoStages : comparisonStages)" :key="key">
                 <th scope="row">{{ label }}</th>
-                <td>{{ formatMetric(comparison[key]?.foreground_p95_ms, 'ms', '—') }}</td>
-                <td>{{ formatMetric(comparison[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
-                <td :class="{ missed: comparison[key]?.periodic_misses > 0 }">{{ formatMisses(comparison[key]) }}</td>
+                <td v-if="automatic">{{ automatic.samples[key]?.foreground_samples ?? '—' }}</td>
+                <td>{{ formatMetric((automatic?.samples ?? comparison)[key]?.foreground_p95_ms, 'ms', '—') }}</td>
+                <td>{{ formatMetric((automatic?.samples ?? comparison)[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
+                <td :class="{ missed: (automatic?.samples ?? comparison)[key]?.periodic_misses > 0 }">{{ formatMisses((automatic?.samples ?? comparison)[key]) }}</td>
               </tr>
             </tbody>
           </table>
@@ -558,7 +620,7 @@ onUnmounted(() => {
       <summary>实验进程明细表（{{ experiment.processes.length }} 个受管进程）</summary>
       <div class="table-scroll">
         <table>
-          <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>单核 CPU</th><th>整机 CPU</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
+          <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>单核 CPU</th><th>整机 CPU</th><th>驻留内存</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
           <tbody>
             <tr
               v-for="row in experiment.processes"
@@ -572,6 +634,7 @@ onUnmounted(() => {
               <td>{{ row.core }}</td>
               <td>{{ row.cpu_percent == null ? '—' : `${row.cpu_percent.toFixed(1)}%` }}</td>
               <td>{{ row.cpu_percent == null || !processSnapshot?.logical_cpus ? '—' : `${(row.cpu_percent / processSnapshot.logical_cpus).toFixed(1)}%` }}</td>
+              <td>{{ formatMetric(row.memory_mb, 'MiB', '—') }}</td>
               <td>{{ row.original_priority }}</td>
               <td>{{ row.priority ?? '—' }}</td>
               <td>{{ row.running && targets.get(row.pid)?.created_at === row.created_at ? targets.get(row.pid).suggested_priority : '—' }}</td>
@@ -580,8 +643,9 @@ onUnmounted(() => {
           </tbody>
         </table>
       </div>
-      <p class="note">同时展示单核满载（100%）与整机归一化（÷ {{ processSnapshot?.logical_cpus ?? '—' }} 逻辑核心）两种 CPU 口径，与上方「实时进程空间」完全对齐。</p>
+      <p class="note">同时展示单核满载（100%）与整机归一化（÷ {{ processSnapshot?.logical_cpus ?? '—' }} 逻辑核心）两种 CPU 口径，与上方「实时进程空间」完全对齐。驻留内存含共享页，各进程数值相加可能重复计数。</p>
     </details>
+    <ExperimentHistory ref="archivePanel" :revision="archiveRevision" :decisions="decisions" :priorities="priorityLabels" />
   </main>
 </template>
 

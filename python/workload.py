@@ -195,7 +195,14 @@ if __name__ == "__main__":
     parser.add_argument("core", type=int)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--feedback", action="store_true")
+    parser.add_argument("--deadline", type=float)
     args = parser.parse_args()
+    if args.deadline is not None:
+        def time_limit():
+            time.sleep(max(0, args.deadline - time.perf_counter()))
+            os._exit(1)
+
+        Thread(target=time_limit, daemon=True).start()
     psutil.Process().cpu_affinity([args.core])
     startup = {"pid": os.getpid()}
     if args.role == "periodic":
