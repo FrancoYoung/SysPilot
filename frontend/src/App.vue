@@ -3,21 +3,25 @@ import { LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from 'echarts/components'
 import { init, use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import ExperimentHistory from './components/ExperimentHistory.vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import DecisionFlow from './components/DecisionFlow.vue'
+import ExperimentHistory from './components/ExperimentHistory.vue'
 import ProcessSpace from './components/ProcessSpace.vue'
 
 use([LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer])
 
+const activeTab = ref('workbench') // 'workbench' | 'history' | 'processes'
 const archivePanel = ref(null)
 const archiveRevision = ref(0)
+const healthInfo = ref(null)
 const experiment = ref(null)
 const processSnapshot = ref(null)
 const intentText = ref('')
 const lastPreview = ref(null)
 const summary = ref(null)
-const pressureWorkers = ref(6)
+const pressureWorkers = ref(4)
+const pressureMemoryMb = ref(160)
+const headlessStart = ref(true)
 const busy = ref('')
 const error = ref('')
 const previewError = ref('')
@@ -25,61 +29,115 @@ const connected = ref(false)
 const timeline = ref(null)
 const workflowTitle = ref(null)
 const trialTitle = ref(null)
+const nowTick = ref(Date.now())
 const history = []
 let chart
 let timer
+let clockTimer
 let observer
 let polling = false
 let revision = 0
 
 const intentPresets = [
-  '保存必须准时，界面尽量流畅',
-  '优先保证前台动画流畅，降低后台影响',
-  '尽量提高后台批处理吞吐量',
+  { label: '开会防卡（不杀后台）', text: '我在开会共享屏幕，后台别把界面卡住，但也别停后台' },
+  { label: '释放后台内存', text: '电脑内存快满了，优先把后台冷内存腾出来' },
+  { label: '保存必须准时', text: '保存必须准时，界面尽量流畅' },
+  { label: '离开工位跑后台', text: '我要离开工位半小时，全力提高后台吞吐量，界面卡点无所谓' },
 ]
 
 const decisions = {
   CLARIFY_INTENT: '需要确认调度目标',
-  PROTECT_DEADLINE: '建议提高定时任务优先级',
-  DOWNGRADE_BACKGROUND: '建议降低后台优先级',
-  UPGRADE_BACKGROUND: '建议提高后台优先级',
-  RESTORE_BACKGROUND: '建议恢复后台优先级',
-  NO_OP: '保持现状',
+  PROTECT_DEADLINE: '提高定时任务优先级',
+  DOWNGRADE_BACKGROUND: '降低后台 CPU 优先级',
+  MIGRATE_BACKGROUND_CORES: '跨核隔离 + EcoQoS',
+  TRIM_BACKGROUND_MEMORY: '内存工作集修剪 + 低内存优先级',
+  ISOLATE_AND_TRIM: '多维组合：跨核隔离 + EcoQoS + 释放内存',
+  UPGRADE_BACKGROUND: '提高后台优先级',
+  RESTORE_BACKGROUND: '恢复后台优先级',
+  NO_OP: '保持现状 / 观察建议',
   INSUFFICIENT_DATA: '采样不足',
 }
 const priorityLabels = { Idle: '空闲', 'Below Normal': '低于普通', Normal: '普通', 'Above Normal': '高于普通' }
+const memPriorityLabels = { 1: '极低 (1)', 2: '低 (2)', 3: '较低 (3)', 4: '中低 (4)', 5: '正常 (5)' }
 const checkLabels = { met: '已达成', not_met: '未达成', unknown: '尚无法判断' }
 const restoredTrialMessages = {
-  completed: '试跑完成，已恢复优先级。',
-  cancelled: '试跑已取消，已恢复优先级。',
-  failed: '试跑未取得可对照的数据，已恢复优先级。',
+  completed: '试跑完成，所有资源设置已恢复并读回核验。',
+  cancelled: '试跑已取消，所有资源设置已恢复。',
+  failed: '试跑未取得完整对照数据，已恢复原始设置。',
 }
 const pending = {
-  auto: '正在启动单核自动对照…', start: '正在启动实验…', pressure: '正在启动后台压力…',
-  release: '正在解除后台压力…', preview: 'Agent 正在分析…', trial: '正在应用试跑策略…', stop: '正在停止负载…',
+  auto: '正在启动智能自动对照…',
+  start: '正在标定算力并启动沙箱…',
+  pressure: '正在启动后台 CPU 与内存负载…',
+  release: '正在解除后台压力…',
+  preview: 'Agent 正在理解场景并规划策略…',
+  trial: '正在执行多维调度策略…',
+  'trial-cancel': '正在取消试跑并恢复设置…',
+  stop: '正在停止实验负载…',
 }
 const agents = { deepseek: 'DeepSeek', langgraph: 'LangGraph 本地规则', rules: '本地规则' }
 const comparisonStages = { baseline: '无压力基线', pressure: '后台施压', recovery: '解除压力后' }
-const autoStages = { idle: '无压力参考', pressure: '竞争基线', adjusted: '调度后', rollback: '同压力回滚后' }
-const automatic = computed(() => experiment.value?.auto ?? summary.value?.auto)
-const phaseMarkers = { adjusted: '降低优先级', rollback: '恢复优先级', pressure: '开始施压', recovery: '解除压力' }
-const processRoles = { foreground: '前台动画', background: '后台批处理', periodic: '定时任务' }
+const phaseMarkers = {
+  pressure: '开始施压',
+  adjusted: '策略 A：降优',
+  replan: 'Agent 重规划 B',
+  rollback: '恢复原设置',
+  recovery: '解除压力',
+}
+const processRoles = { foreground: '前台任务', background: '后台批处理', periodic: '定时任务' }
 
+const automatic = computed(() => experiment.value?.auto ?? summary.value?.auto)
 const memory = computed(() => lastPreview.value?.memory ?? (lastPreview.value ? null : automatic.value?.memory))
 const proposal = computed(() => lastPreview.value)
-const trial = computed(() => automatic.value ? null : experiment.value?.trial ?? summary.value?.trial)
+const trial = computed(() => (automatic.value ? null : experiment.value?.trial ?? summary.value?.trial))
 const trialRunning = computed(() => trial.value?.status === 'running')
+const trialElapsedSeconds = computed(() => {
+  if (!trialRunning.value || !trial.value?.started_at) return 0
+  const dur = trial.value.duration_seconds ?? 5
+  const sec = (nowTick.value - Date.parse(trial.value.started_at)) / 1000
+  return Math.max(0, Math.min(dur, Math.floor(sec)))
+})
+
 const canTrial = computed(() => proposal.value?.analysis_id && proposal.value.intent && !proposal.value.clarification
   && proposal.value.targets.length && samplesReady.value
   && experiment.value?.phase === proposal.value.evidence.phase && !requiredTaskExited.value
   && !trialRunning.value && trial.value?.restored !== false && trial.value?.analysis_id !== proposal.value.analysis_id)
 const targets = computed(() => new Map(proposal.value?.targets.map(row => [row.pid, row]) ?? []))
-const priorityChanges = computed(() => {
-  const changes = proposal.value?.targets.map(({ priority, suggested_priority }) =>
-    `${priorityLabels[priority] ?? priority} → ${priorityLabels[suggested_priority] ?? suggested_priority}`,
-  ) ?? []
-  return [...new Set(changes)].join('、')
+const proposalActionChips = computed(() => {
+  const list = proposal.value?.targets ?? []
+  if (!list.length) return []
+  const chips = new Set()
+  for (const row of list) {
+    if (row.suggested_priority && row.suggested_priority !== row.priority) {
+      chips.add(`CPU 优先级：${priorityLabels[row.priority] ?? row.priority} → ${priorityLabels[row.suggested_priority] ?? row.suggested_priority}`)
+    }
+    if (row.suggested_core != null && row.suggested_core !== row.core) {
+      chips.add(`核心迁移：CPU ${row.core ?? '—'} → CPU ${row.suggested_core}`)
+    }
+    if (row.suggested_eco_qos) chips.add('Windows 11 EcoQoS 效率模式')
+    if (row.suggested_memory_priority != null) chips.add(`内存优先级 → ${memPriorityLabels[row.suggested_memory_priority] ?? row.suggested_memory_priority}`)
+    if (row.trim_memory) chips.add('修剪后台冷工作集 (EmptyWorkingSet)')
+  }
+  return [...chips]
 })
+
+const autoStageRows = computed(() => {
+  const auto = automatic.value
+  if (!auto) return []
+  const rows = [
+    { key: 'idle', label: '1. 无压力参考' },
+    { key: 'pressure', label: '2. 竞争基线' },
+  ]
+  if (auto.samples?.attempt_1) {
+    rows.push({ key: 'attempt_1', label: '3a. 策略 A（降优回滚）', tone: 'warn' })
+    rows.push({ key: 'adjusted', label: '3b. 策略 B（Agent 重规划）', tone: 'good' })
+  } else {
+    rows.push({ key: 'adjusted', label: '3. 调度后复测' })
+  }
+  rows.push({ key: 'rollback', label: '4. 同压力回滚核验' })
+  return rows
+})
+
 const comparison = computed(() => experiment.value?.comparison ?? summary.value?.comparison)
 const metricsSource = computed(() => experiment.value ?? summary.value)
 const requiredTaskExited = computed(() => experiment.value?.processes.some(row => row.role !== 'background' && !row.running))
@@ -88,52 +146,61 @@ const samplesReady = computed(() => experiment.value?.foreground_p95_ms != null 
 const showIntent = computed(() => !experiment.value?.auto && !requiredTaskExited.value && experiment.value?.phase !== 'recovery')
 const canAnalyze = computed(() => showIntent.value && connected.value && !busy.value && !trialRunning.value
   && Boolean(intentText.value.trim()) && (experiment.value?.phase !== 'pressure' || samplesReady.value))
+
 const sampledSeconds = computed(() => {
   const { observed_at, window_started_at, window_seconds } = experiment.value
   const seconds = (Date.parse(observed_at) - Date.parse(window_started_at)) / 1000
   return Math.max(0, Math.min(window_seconds, Math.floor(seconds)))
 })
 
+const recentLatencies = computed(() => experiment.value?.recent_latencies ?? [])
+const maxRecentLatency = computed(() => Math.max(60, ...recentLatencies.value))
+
 const currentStepIndex = computed(() => {
-  if (!experiment.value) return 0
+  if (!experiment.value) return summary.value ? 4 : 0
   if (experiment.value.phase === 'idle') return 1
-  if (['pressure', 'adjusted', 'kept'].includes(experiment.value.phase)) return 2
+  if (['pressure', 'adjusted', 'replan', 'kept'].includes(experiment.value.phase)) return 2
   return 3
 })
 
 const stage = computed(() => {
   const round = experiment.value
-  if (!round) return summary.value ? '本轮实验已结束' : 'CPU 调度分析'
-  if (round.auto) return '前台优先 · 自动对照'
+  if (!round) return summary.value ? '本轮实验已完成' : 'Agent 场景调度台'
+  if (round.auto) return round.phase === 'replan' ? 'Agent 反思重规划中' : '智能自动对照（含重规划）'
   if (requiredTaskExited.value) return '实验任务已退出'
-  if (round.phase === 'idle') {
-    return samplesReady.value ? '基线采样完成' : '正在采集基线'
-  }
-  if (round.phase === 'recovery') return round.foreground_p95_ms == null ? '正在采集恢复数据' : '三阶段对照已完成'
-  return samplesReady.value ? '后台施压中' : '正在采集施压数据'
+  if (round.phase === 'idle') return samplesReady.value ? '基线标定完成' : '正在采集无压力基线'
+  if (round.phase === 'recovery') return round.foreground_p95_ms == null ? '正在采集恢复数据' : '对照验证已完成'
+  return samplesReady.value ? '多维负载竞争中' : '正在采集竞争数据'
 })
 
 const stageHint = computed(() => {
   const round = experiment.value
-  if (!connected.value) return '等待实验服务连接。请确认启动脚本仍在运行。'
+  if (!connected.value) return '正在连接本地实验服务…'
   if (round?.auto) return round.auto.message
   if (!round) {
-    if (!summary.value) return '可直接观察下方本机实时进程空间，或输入一句话分析负载、启动模拟验证调度策略。'
-    return '负载已停止，下方保留本轮实验结果。'
+    if (!summary.value) return '用自然语言描述体验诉求，或点击「一键智能对照」观看 Agent 自主试错、回滚、重规划并释放 CPU 与内存。'
+    return '负载已全部停止并安全恢复，右侧保留本轮完整对照结果。'
   }
-  if (requiredTaskExited.value) return '前台动画或定时任务已退出，请结束本轮后重新开始。'
+  if (requiredTaskExited.value) return '前台或定时任务已退出，请结束本轮实验后重试。'
   if (round.phase === 'idle') return samplesReady.value
-    ? `基线已就绪。点击「开始施压」将启动 ${pressureWorkers.value} 个后台进程制造 CPU 争用。`
-    : '正在等待前台动画和定时任务的基线采样数据…'
+    ? `无压力基线已就绪。点击「施加 CPU + 内存压力」制造真实资源竞争。`
+    : '已完成算力自校准，正在等待无压力基线窗口…'
   if (round.phase === 'pressure') return samplesReady.value
-    ? '输入或选择下方调度意图，让 Agent 分析并给出优先级调度策略。'
-    : '正在采集高压状态下的指标，完成后即可调用 Agent。'
-  return sampling.value ? '后台批处理已停止，正在采集恢复数据…' : '已解除压力，可查看三阶段对照与指标恢复情况。'
+    ? '点击上方场景芯片或输入一句话，让 Agent 规划跨核隔离、EcoQoS 或内存修剪策略。'
+    : '正在采集高压竞争指标，完成后即可调用 Agent 规划并试跑。'
+  return sampling.value ? '后台负载已停止，正在采集恢复数据…' : '压力已解除，可查看前后对照与指标曲线。'
 })
 
-function applyPreset(text) {
-  intentText.value = text
+function barColor(ms) {
+  if (ms <= 35) return '#10b981'
+  if (ms <= 75) return '#f59e0b'
+  return '#ef4444'
+}
+
+function applyPreset(preset) {
+  intentText.value = preset.text
   clearProposal()
+  if (canAnalyze.value) analyzeIntent()
 }
 
 function formatMetric(value, unit, empty = '未采集') {
@@ -165,6 +232,11 @@ function runTrial() {
   }
 }
 
+function jumpToHistory(id) {
+  activeTab.value = 'history'
+  nextTick(() => archivePanel.value?.search(id))
+}
+
 async function request(path, body) {
   const response = await fetch(`/api/experiment${path}`, body === undefined ? undefined : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -177,17 +249,28 @@ async function request(path, body) {
   return response.json()
 }
 
+async function fetchHealth() {
+  try {
+    const res = await fetch('/api/health')
+    if (res.ok) healthInfo.value = await res.json()
+  } catch { /* ignore */ }
+}
+
 async function fetchProcesses() {
   try {
     const res = await fetch('/api/processes')
-    processSnapshot.value = res.ok ? await res.json() : null
-  } catch {
-    processSnapshot.value = null
-  }
+    if (res.ok) processSnapshot.value = await res.json()
+  } catch { /* keep last snapshot on transient error */ }
 }
 
 function confirmAuto() {
-  if (window.confirm('仅使用 1 个逻辑核心、2 个后台进程，施压最多 15 秒。若前台 P95 升高至少 20%，允许将这两个进程从普通降为低于普通。改善至少 20% 且吞吐损失不超过 15% 时保留 2 秒，否则立即恢复。随后同压力复测并停止。是否开始？')) {
+  if (window.confirm(
+    '一键智能对照将按以下闭环运行（约 18 秒，全自动安全恢复）：\n'
+    + '1. 标定前台算力并采集 3 秒无压力基线；\n'
+    + '2. 同核启动 2 个后台进程（共约 320 MiB 驻留内存）采集竞争基线；\n'
+    + '3. 先试跑策略 A（同核降低优先级）；若吞吐损失超 15%，自动回滚并由 Agent 反思重规划策略 B（跨核隔离 + Windows EcoQoS + 修剪后台冷内存）；\n'
+    + '4. 复测达标后短时保留，最后恢复全部原设置并做同压力对照后停止。是否开始？',
+  )) {
     action('auto')
   }
 }
@@ -240,7 +323,7 @@ function updateChart() {
       {
         data: history.map(point => [point.observed_at, point.foreground_p95_ms]),
         markLine: {
-          symbol: 'none', label: { formatter: '{b}' },
+          symbol: 'none', label: { formatter: '{b}', fontSize: 11 },
           data: history.filter(point => point.phaseChanged && phaseMarkers[point.phase]).map(point => ({
             name: phaseMarkers[point.phase], xAxis: point.phase_started_at ?? point.observed_at,
           })),
@@ -299,35 +382,49 @@ async function action(name, body = {}) {
 
 function resizeChart() {
   if (!timeline.value?.clientWidth) return
-  if (chart) {
-    chart.resize()
-    return
-  }
+  if (chart) { chart.resize(); return }
   chart = init(timeline.value)
   chart.setOption({
     color: ['#0d9488', '#3b82f6'],
     tooltip: { trigger: 'axis' },
-    legend: { bottom: 4 },
-    grid: { top: 40, bottom: 65, left: 60, right: 70 },
+    legend: { bottom: 2 },
+    grid: { top: 34, bottom: 52, left: 52, right: 56 },
     xAxis: { type: 'time' },
     yAxis: [{ type: 'value', name: '毫秒' }, { type: 'value', name: '任务/秒' }],
     series: [
-      { name: '前台 P95 延迟', type: 'line', yAxisIndex: 0, showSymbol: false, smooth: true },
-      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: false, smooth: true, lineStyle: { type: 'dashed' } },
+      { name: '前台 P95 延迟', type: 'line', yAxisIndex: 0, showSymbol: true, symbolSize: 5, connectNulls: true, smooth: true },
+      { name: '后台吞吐量', type: 'line', yAxisIndex: 1, showSymbol: true, symbolSize: 5, connectNulls: true, smooth: true, lineStyle: { type: 'dashed' } },
     ],
   })
   updateChart()
 }
 
+watch(timeline, el => {
+  if (el) {
+    observer?.observe(el)
+    nextTick(resizeChart)
+  } else if (chart) {
+    chart.dispose()
+    chart = null
+  }
+})
+
+watch(activeTab, tab => {
+  if (tab === 'workbench') nextTick(resizeChart)
+})
+
 onMounted(() => {
   observer = new ResizeObserver(resizeChart)
   if (timeline.value) observer.observe(timeline.value)
+  fetchHealth()
   poll()
   timer = setInterval(poll, 1000)
+  clockTimer = setInterval(() => { nowTick.value = Date.now() }, 500)
 })
 
 onUnmounted(() => {
   clearInterval(timer)
+  clearInterval(clockTimer)
   observer?.disconnect()
   chart?.dispose()
 })
@@ -336,291 +433,401 @@ onUnmounted(() => {
 <template>
   <main>
     <header class="top-header">
-      <div>
+      <div class="brand-wrap">
         <div class="brand-row">
           <h1>SysPilot</h1>
-          <span class="brand-tag">CPU 争用与进程可视化看板</span>
+          <span class="brand-tag">Agentic OS 智能资源调度工作台</span>
         </div>
-        <p class="subtitle">实时洞察本机高占用进程，直观对比前台动画、后台批处理与定时任务的调度效果。</p>
-      </div>
-      <span class="status" :class="{ online: connected }">
-        <span class="status-dot"></span>
-        {{ connected ? '实验服务已连接' : '实验服务未连接' }}
-      </span>
-    </header>
-
-    <!-- Main Process Space Visualization -->
-    <ProcessSpace
-      :process-snapshot="processSnapshot"
-      :experiment="experiment"
-      :proposal="proposal"
-      :trial="trial"
-      :connected="connected"
-    />
-
-    <!-- Workflow & Intent Control Card -->
-    <section class="panel workflow" aria-labelledby="workflow-title">
-      <div class="workflow-top">
-        <div>
-          <h2 id="workflow-title" ref="workflowTitle" tabindex="-1" aria-live="polite">{{ stage }}</h2>
-          <p class="stage-hint">{{ stageHint }}</p>
-        </div>
-        <ol class="stepper" aria-label="实验流程">
-          <li :class="{ done: currentStepIndex > 0, current: currentStepIndex === 0 }">1. 实时观察</li>
-          <li :class="{ done: currentStepIndex > 1, current: currentStepIndex === 1 }">2. 基线采样</li>
-          <li :class="{ done: currentStepIndex > 2, current: currentStepIndex === 2 }">3. 施压调度</li>
-          <li :class="{ current: currentStepIndex === 3 }">4. 恢复对照</li>
-        </ol>
+        <p class="subtitle">用自然语言弥合体验诉求与操作系统调度之间的语义鸿沟：CPU 优先级 · 跨核隔离 · EcoQoS · 内存工作集调度。</p>
       </div>
 
-      <div v-if="sampling" class="sampling">
-        <progress :value="sampledSeconds" :max="experiment.window_seconds" aria-label="当前阶段采样进度"></progress>
-        <span>采样进度 {{ sampledSeconds }} / {{ experiment.window_seconds }} 秒</span>
-      </div>
-
-      <form v-if="showIntent" class="intent-form" @submit.prevent="analyzeIntent">
-        <label for="scheduling-intent">告诉 Agent 你的调度意图</label>
-        <div class="intent-entry">
-          <input
-            id="scheduling-intent"
-            v-model="intentText"
-            type="text"
-            maxlength="300"
-            placeholder="例如：保存必须准时，界面尽量流畅"
-            :disabled="Boolean(busy) || trialRunning"
-            @input="clearProposal"
-          >
-          <button type="submit" :disabled="!canAnalyze">分析意图</button>
-        </div>
-        <div class="intent-presets" aria-label="常用调度意图快捷填入">
-          <span class="preset-label">试试：</span>
-          <button
-            v-for="preset in intentPresets"
-            :key="preset"
-            type="button"
-            class="preset-chip"
-            :disabled="Boolean(busy) || trialRunning"
-            @click="applyPreset(preset)"
-          >
-            {{ preset }}
+      <div class="header-right">
+        <nav class="nav-tabs" role="tablist" aria-label="主视图切换">
+          <button type="button" role="tab" :aria-selected="activeTab === 'workbench'" :class="{ active: activeTab === 'workbench' }" @click="activeTab = 'workbench'">
+            实时工作台
           </button>
-        </div>
-      </form>
-
-      <div class="controls">
-        <template v-if="!experiment">
-          <button :disabled="Boolean(busy) || !connected" @click="confirmAuto">一键自动对照（单核）</button>
-          <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('start')">启动模拟实验</button>
-        </template>
-        <template v-else>
-          <template v-if="!experiment.auto && !requiredTaskExited">
-            <template v-if="experiment.phase === 'idle'">
-              <button
-                class="primary-alt"
-                :disabled="Boolean(busy) || !connected || !samplesReady || trialRunning"
-                @click="action('pressure', { workers: pressureWorkers })"
-              >
-                开始后台施压（{{ pressureWorkers }} 进程）
-              </button>
-            </template>
-            <template v-else-if="experiment.phase === 'pressure'">
-              <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('release')">解除后台压力</button>
-            </template>
-          </template>
-          <button
-            class="quiet"
-            :disabled="Boolean(busy) || !connected"
-            @click="action('stop')"
-          >
-            {{ experiment.auto ? '紧急停止并恢复' : '结束实验' }}
+          <button type="button" role="tab" :aria-selected="activeTab === 'history'" :class="{ active: activeTab === 'history' }" @click="activeTab = 'history'">
+            实验历史
           </button>
-        </template>
+          <button v-if="experiment" type="button" role="tab" :aria-selected="activeTab === 'processes'" :class="{ active: activeTab === 'processes' }" @click="activeTab = 'processes'">
+            受管进程 ({{ experiment.processes.length }})
+          </button>
+        </nav>
 
-        <details v-if="!experiment?.auto && experiment?.phase === 'idle' && !requiredTaskExited" class="pressure-setting">
-          <summary>压力设置</summary>
-          <label>后台负载
-            <select v-model="pressureWorkers" :disabled="Boolean(busy) || !connected">
-              <option :value="6">高压（6 个进程）</option>
-              <option :value="3">标准（3 个进程）</option>
-            </select>
-          </label>
-        </details>
-      </div>
-
-      <p v-if="busy && busy !== 'preview'" role="status" class="busy-msg">{{ pending[busy] }}</p>
-      <p v-if="error" role="alert" class="error">{{ error }}</p>
-    </section>
-
-    <DecisionFlow
-      :round="experiment"
-      :auto="proposal || busy === 'preview' || previewError ? null : automatic"
-      :plan="proposal ?? (!previewError && !busy ? summary?.preview : null)"
-      :trial="trial"
-      :busy="busy"
-      :error="previewError || error"
-      :connected="connected"
-      :engines="agents"
-      :priorities="priorityLabels"
-      :decisions="decisions"
-    />
-
-    <section v-if="memory" class="panel" aria-label="策略记忆">
-      <h2>策略记忆 · 相似实验</h2>
-      <p v-if="memory.count">
-        {{ memory.count }} 次相似试验中有 {{ memory.passed }} 次达标。
-        前台 P95 改善中位数 {{ memory.gain.toFixed(1) }}%，后台吞吐损失中位数 {{ memory.loss.toFixed(1) }}%。
-      </p>
-      <p>{{ memory.message }}</p>
-      <p class="note">从最近 100 条记录中匹配相同模式、目标、动作、后台进程数和窗口，调整前 P95 与吞吐量各相差不超过 25%。仅供参考。</p>
-      <a v-if="memory.reference" href="#experiment-history" @click="archivePanel.search(memory.reference)">查看最近匹配实验 · {{ memory.reference.slice(0, 8) }}</a>
-    </section>
-    <p v-if="automatic?.saved === false || trial?.saved === false" role="alert" class="error">本轮记录写入失败，请检查本地存储空间和权限。</p>
-
-    <!-- Metrics, Agent Analysis, Trial & Comparison -->
-    <section v-show="experiment || summary || proposal || busy === 'preview' || previewError" class="panel" aria-labelledby="metrics-title">
-      <h2 id="metrics-title">{{ summary ? '本轮实验结果' : experiment ? '实时实验指标' : '系统观察分析' }}</h2>
-
-      <dl v-if="experiment" class="metrics">
-        <div class="foreground-metric" :style="{ '--response-color': experiment.foreground_response?.color }">
-          <dt>前台延迟（P95）</dt>
-          <dd>{{ formatMetric(experiment.foreground_p95_ms, 'ms', '采样中') }}</dd>
-          <span
-            v-if="experiment.foreground_response && experiment.foreground_p95_ms != null"
-            class="response-label"
-            title="按本轮无压力基线评估，延迟持续变化时才换色"
-          >
-            {{ experiment.foreground_response.label }}
+        <div class="status-group">
+          <span class="status" :class="{ online: connected }">
+            <span class="status-dot"></span>
+            {{ connected ? '服务在线' : '连接中…' }}
+          </span>
+          <span v-if="healthInfo?.ai" class="cap-badge" :class="{ ready: healthInfo.ai.configured }">
+            {{ healthInfo.ai.configured ? `AI · ${healthInfo.ai.model}` : '本地规则模式' }}
+          </span>
+          <span v-if="healthInfo?.win32_supported" class="cap-badge ready" title="已免费启用 Windows 原生 EcoQoS 与内存工作集/优先级调度">
+            Win32 原生调度
           </span>
         </div>
-        <div>
-          <dt>后台吞吐量</dt>
-          <dd>{{ formatMetric(experiment.background_tasks_per_second, '任务/秒', '采样中') }}</dd>
-        </div>
-        <div>
-          <dt>定时任务超时</dt>
-          <dd :class="{ missed: experiment.periodic_misses > 0 }">{{ formatMisses(experiment, '采样中') }}</dd>
-        </div>
-      </dl>
+      </div>
+    </header>
 
-      <section v-if="proposal || busy === 'preview' || previewError" class="strategy" aria-labelledby="strategy-title">
-        <div class="strategy-header">
-          <h3 id="strategy-title">Agent 调度分析</h3>
-          <span v-if="proposal" class="engine-badge">{{ agents[proposal.engine] }}</span>
-        </div>
-        <p v-if="previewError" role="alert" class="error">{{ previewError }}</p>
-        <div role="status" aria-atomic="true" class="strategy-result">
-          <p v-if="busy === 'preview'" class="note">{{ pending.preview }}</p>
-          <template v-else-if="proposal">
-            <p v-if="proposal.intent?.summary" class="strategy-decision"><strong>意图理解：</strong>{{ proposal.intent.summary }}</p>
-            <p v-if="proposal.clarification">{{ proposal.clarification }}</p>
-            <template v-else>
-              <p v-if="proposal.evidence.phase !== 'system'" class="strategy-decision"><strong>{{ decisions[proposal.decision] }}</strong></p>
-              <p v-if="priorityChanges">{{ proposal.targets[0].role === 'periodic' ? '定时任务' : `${proposal.targets.length} 个后台进程` }} · {{ priorityChanges }}</p>
-              <p class="note">{{ proposal.reason }}</p>
-            </template>
-            <p v-if="proposal.ai_status" class="note">{{ proposal.ai_status }}</p>
-            <p v-if="!proposal.clarification && proposal.evidence.phase === 'system'" class="note">
-              CPU {{ formatMetric(proposal.evidence.system_cpu_percent, '%') }} · 内存 {{ formatMetric(proposal.evidence.system_memory_percent, '%') }} ·
-              {{ proposal.evidence.busy_cores }} / {{ proposal.evidence.logical_cpus }} 个核心负载达到 85%。
-            </p>
-            <p v-else-if="!proposal.clarification" class="note">
-              分析时：前台 P95 {{ formatMetric(proposal.evidence.foreground_p95_ms, 'ms') }}（较基线 {{ formatChange(proposal.evidence) }}），
-              后台 {{ formatMetric(proposal.evidence.background_tasks_per_second, '任务/秒') }}，定时任务超时 {{ formatMisses(proposal.evidence) }}。
-            </p>
-          </template>
-        </div>
-        <div v-if="canTrial" class="strategy-options">
-          <button :disabled="Boolean(busy) || !connected" @click="runTrial">试跑该策略</button>
-        </div>
-      </section>
-
-      <section v-if="trial" class="comparison" aria-labelledby="trial-title">
-        <h3 id="trial-title" ref="trialTitle" tabindex="-1">策略试跑结果</h3>
-        <p v-if="trialRunning" role="status">正在采样验证，约 5 秒后自动恢复优先级…</p>
-        <p v-else-if="trial.report" role="status" class="trial-verdict">{{ trial.report.summary }}</p>
-        <p v-else-if="trial.restored" role="status">{{ restoredTrialMessages[trial.status] }}</p>
-        <p v-if="trial.intent?.summary && trial.analysis_id !== proposal?.analysis_id" class="note">
-          试跑目标 · {{ trial.intent.summary }}
-        </p>
-        <ul v-if="trial.actions?.length" class="trial-actions note" aria-label="已应用的优先级调整">
-          <li v-for="item in trial.actions" :key="`${item.role}-${item.before}-${item.after}`">
-            {{ item.role === 'periodic' ? '定时任务' : `${item.count} 个后台进程` }} · {{ priorityLabels[item.before] ?? item.before }} → {{ priorityLabels[item.after] ?? item.after }}
-          </li>
-        </ul>
-        <p v-if="!trialRunning && trial.restored === false" role="alert" class="error">部分优先级未恢复，请结束实验清理负载。</p>
-        <p v-if="!trialRunning && trial.restored && trial.report" class="note">已自动恢复原始优先级。</p>
-        <details v-if="trial.after || trial.report?.checks?.length" class="more">
-          <summary>查看验证详情</summary>
-          <ul v-if="trial.report?.checks?.length" class="trial-checks">
-            <li v-for="check in trial.report.checks" :key="check.label">
-              {{ check.label }} · {{ checkLabels[check.status] }}
-            </li>
-          </ul>
-          <div v-if="trial.after" class="table-scroll">
-            <table aria-labelledby="trial-title">
-              <thead><tr><th>指标</th><th>调整前</th><th>调整后</th></tr></thead>
-              <tbody>
-                <tr><th scope="row">前台 P95</th><td>{{ formatMetric(trial.before.foreground_p95_ms, 'ms') }}</td><td>{{ formatMetric(trial.after.foreground_p95_ms, 'ms') }}</td></tr>
-                <tr><th scope="row">后台吞吐量</th><td>{{ formatMetric(trial.before.background_tasks_per_second, '任务/秒') }}</td><td>{{ formatMetric(trial.after.background_tasks_per_second, '任务/秒') }}</td></tr>
-                <tr><th scope="row">定时任务超时</th><td>{{ formatMisses(trial.before) }}</td><td>{{ formatMisses(trial.after) }}</td></tr>
-              </tbody>
-            </table>
+    <!-- Main Workbench View -->
+    <div v-show="activeTab === 'workbench'" class="workbench-grid">
+      <!-- Left Column: Agent Scenario Control & Strategy Planning -->
+      <aside class="control-col">
+        <section class="panel workflow" aria-labelledby="workflow-title">
+          <div class="workflow-top">
+            <h2 id="workflow-title" ref="workflowTitle" tabindex="-1" aria-live="polite">{{ stage }}</h2>
+            <ol class="stepper" aria-label="实验流程">
+              <li :class="{ done: currentStepIndex > 0, current: currentStepIndex === 0 }">1. 观察</li>
+              <li :class="{ done: currentStepIndex > 1, current: currentStepIndex === 1 }">2. 基线</li>
+              <li :class="{ done: currentStepIndex > 2, current: currentStepIndex === 2 }">3. 调度</li>
+              <li :class="{ done: currentStepIndex > 3, current: currentStepIndex === 3 }">4. 核验</li>
+            </ol>
           </div>
-        </details>
-      </section>
+          <p class="stage-hint">{{ stageHint }}</p>
 
-      <section v-if="comparison" class="comparison" aria-labelledby="comparison-title">
-        <h3 id="comparison-title">{{ automatic ? '前台优先 · 同压力对照' : '三阶段对照' }}</h3>
-        <template v-if="automatic">
-          <p role="status">{{ automatic.message }}</p>
-          <p v-if="automatic.pids" class="note">后台 PID {{ automatic.pids.join('、') }} · 普通 → 低于普通</p>
-          <p v-if="automatic.verdict" class="trial-verdict">
-            前台 P95 改善 {{ automatic.verdict.gain == null ? '无法计算' : automatic.verdict.gain.toFixed(2) + '%' }} ·
-            后台吞吐损失 {{ automatic.verdict.loss == null ? '无法计算' : automatic.verdict.loss.toFixed(2) + '%' }}。
-            {{ automatic.verdict.reason }}
+          <div v-if="sampling" class="sampling">
+            <progress :value="sampledSeconds" :max="experiment.window_seconds" aria-label="当前阶段采样进度"></progress>
+            <span>{{ sampledSeconds }} / {{ experiment.window_seconds }} 秒</span>
+          </div>
+
+          <div class="controls">
+            <template v-if="!experiment">
+              <button class="hero-btn" :disabled="Boolean(busy) || !connected" @click="confirmAuto">
+                ✦ 一键智能对照（含反思重规划）
+              </button>
+              <button class="secondary" :disabled="Boolean(busy) || !connected" @click="action('start', { headless: headlessStart })">
+                启动手动沙箱
+              </button>
+            </template>
+            <template v-else>
+              <template v-if="!experiment.auto && !requiredTaskExited">
+                <button
+                  v-if="experiment.phase === 'idle'"
+                  class="primary-alt"
+                  :disabled="Boolean(busy) || !connected || !samplesReady || trialRunning"
+                  @click="action('pressure', { workers: pressureWorkers, memory_mb: pressureMemoryMb })"
+                >
+                  施加 CPU + 内存压力（{{ pressureWorkers }} 进程）
+                </button>
+                <button
+                  v-else-if="experiment.phase === 'pressure'"
+                  class="secondary"
+                  :disabled="Boolean(busy) || !connected"
+                  @click="action('release')"
+                >
+                  解除后台压力
+                </button>
+              </template>
+              <button class="quiet" :disabled="Boolean(busy) || !connected" @click="action('stop')">
+                {{ experiment.auto ? '紧急停止并恢复' : '结束实验' }}
+              </button>
+            </template>
+          </div>
+
+          <details v-if="!experiment || (experiment.phase === 'idle' && !experiment.auto)" class="sandbox-settings">
+            <summary>沙箱参数设置</summary>
+            <div class="settings-grid">
+              <label v-if="!experiment" class="check-row">
+                <input v-model="headlessStart" type="checkbox">
+                <span>隐藏桌面 Tkinter 弹窗（使用网页体感舱）</span>
+              </label>
+              <label>后台进程数
+                <select v-model.number="pressureWorkers" :disabled="Boolean(busy)">
+                  <option :value="2">2 个进程</option>
+                  <option :value="4">4 个进程（推荐）</option>
+                  <option :value="6">6 个进程（高压）</option>
+                </select>
+              </label>
+              <label>单进程模拟内存
+                <select v-model.number="pressureMemoryMb" :disabled="Boolean(busy)">
+                  <option :value="0">仅 CPU（0 MiB）</option>
+                  <option :value="160">160 MiB / 进程</option>
+                  <option :value="256">256 MiB / 进程</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <form v-if="showIntent" class="intent-form" @submit.prevent="analyzeIntent">
+            <label for="scheduling-intent">告诉 Agent 你的体验诉求（自然语言）</label>
+            <div class="intent-entry">
+              <input
+                id="scheduling-intent"
+                v-model="intentText"
+                type="text"
+                maxlength="300"
+                placeholder="例如：开会共享屏幕，后台别卡也别停"
+                :disabled="Boolean(busy) || trialRunning"
+                @input="clearProposal"
+              >
+              <button type="submit" :disabled="!canAnalyze">分析</button>
+            </div>
+            <div class="intent-presets" aria-label="典型场景快捷分析">
+              <button
+                v-for="preset in intentPresets"
+                :key="preset.label"
+                type="button"
+                class="preset-chip"
+                :disabled="Boolean(busy) || trialRunning || !connected || (experiment?.phase === 'pressure' && !samplesReady)"
+                @click="applyPreset(preset)"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
+          </form>
+
+          <p v-if="busy && busy !== 'preview'" role="status" class="busy-msg">{{ pending[busy] }}</p>
+          <p v-if="error" role="alert" class="error">{{ error }}</p>
+        </section>
+
+        <!-- Agent Analysis Card -->
+        <section v-if="proposal || busy === 'preview' || previewError" class="panel strategy-panel" aria-labelledby="strategy-title">
+          <div class="strategy-header">
+            <h3 id="strategy-title">Agent 调度方案</h3>
+            <span v-if="proposal" class="engine-badge">{{ agents[proposal.engine] }}</span>
+          </div>
+          <p v-if="previewError" role="alert" class="error">{{ previewError }}</p>
+          <div role="status" aria-atomic="true" class="strategy-result">
+            <p v-if="busy === 'preview'" class="note">{{ pending.preview }}</p>
+            <template v-else-if="proposal">
+              <p v-if="proposal.intent?.summary" class="strategy-decision"><strong>意图理解：</strong>{{ proposal.intent.summary }}</p>
+              <p v-if="proposal.clarification" class="clarify-box">{{ proposal.clarification }}</p>
+              <template v-else>
+                <p v-if="proposal.evidence.phase !== 'system'" class="decision-pill">
+                  {{ decisions[proposal.decision] ?? proposal.decision }}
+                </p>
+                <div v-if="proposalActionChips.length" class="action-chips">
+                  <span v-for="chip in proposalActionChips" :key="chip" class="action-chip">{{ chip }}</span>
+                </div>
+                <p class="reason-text">{{ proposal.reason }}</p>
+              </template>
+              <p v-if="proposal.ai_status" class="note">{{ proposal.ai_status }}</p>
+            </template>
+          </div>
+          <div v-if="canTrial" class="strategy-options">
+            <button :disabled="Boolean(busy) || !connected" @click="runTrial">授权并试跑该策略</button>
+          </div>
+        </section>
+
+        <!-- Manual Trial Status Card -->
+        <section v-if="trial" class="panel trial-panel" aria-labelledby="trial-title">
+          <div class="trial-head">
+            <h3 id="trial-title" ref="trialTitle" tabindex="-1">策略试跑验证</h3>
+            <button v-if="trialRunning" class="quiet mini-btn" :disabled="Boolean(busy)" @click="action('trial-cancel')">
+              取消试跑
+            </button>
+          </div>
+          <template v-if="trialRunning">
+            <div class="sampling">
+              <progress :value="trialElapsedSeconds" :max="trial.duration_seconds ?? 5" aria-label="试跑采样进度"></progress>
+              <span>复测中 {{ trialElapsedSeconds }} / {{ trial.duration_seconds ?? 5 }} 秒</span>
+            </div>
+            <p class="note">正在实时生效并验证收益，结束后自动恢复原始设置并读回核验。</p>
+          </template>
+          <p v-else-if="trial.report" role="status" class="trial-verdict">{{ trial.report.summary }}</p>
+          <p v-else-if="trial.restored" role="status">{{ restoredTrialMessages[trial.status] }}</p>
+          <p v-if="!trialRunning && trial.restored === false" role="alert" class="error">部分资源设置未恢复，请结束实验清理负载。</p>
+          <details v-if="trial.after || trial.report?.checks?.length" class="more" open>
+            <summary>前后对照详情</summary>
+            <ul v-if="trial.report?.checks?.length" class="trial-checks">
+              <li v-for="check in trial.report.checks" :key="check.label">
+                {{ check.label }} · <strong>{{ checkLabels[check.status] }}</strong>
+              </li>
+            </ul>
+            <div v-if="trial.after" class="table-scroll">
+              <table>
+                <thead><tr><th>指标</th><th>调整前</th><th>调整后</th></tr></thead>
+                <tbody>
+                  <tr><th>前台 P95</th><td>{{ formatMetric(trial.before.foreground_p95_ms, 'ms') }}</td><td>{{ formatMetric(trial.after.foreground_p95_ms, 'ms') }}</td></tr>
+                  <tr><th>后台吞吐</th><td>{{ formatMetric(trial.before.background_tasks_per_second, '任务/秒') }}</td><td>{{ formatMetric(trial.after.background_tasks_per_second, '任务/秒') }}</td></tr>
+                  <tr v-if="trial.before.background_memory_mb != null || trial.after.background_memory_mb != null">
+                    <th>后台内存</th>
+                    <td>{{ formatMetric(trial.before.background_memory_mb, 'MiB') }}</td>
+                    <td>{{ formatMetric(trial.after.background_memory_mb, 'MiB') }}</td>
+                  </tr>
+                  <tr><th>定时超时</th><td>{{ formatMisses(trial.before) }}</td><td>{{ formatMisses(trial.after) }}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+
+        <!-- Strategy Memory Card -->
+        <section v-if="memory" class="panel memory-panel" aria-label="策略记忆">
+          <h3>策略记忆 · 相似历史</h3>
+          <p v-if="memory.count" class="memory-stat">
+            匹配 <strong>{{ memory.count }}</strong> 次，达标 <strong>{{ memory.passed }}</strong> 次 ·
+            P95 改善中位数 <strong>{{ memory.gain.toFixed(1) }}%</strong> · 吞吐损失中位数 <strong>{{ memory.loss.toFixed(1) }}%</strong>
           </p>
-          <p class="note">每阶段采样 3 秒。竞争和调度阶段前台样本各需至少 20 个。以竞争基线为准，改善 ≥ 20% 且损失 ≤ 15% 才短时保留。负损失表示吞吐量提高。</p>
-        </template>
-        <div class="table-scroll">
-          <table aria-labelledby="comparison-title">
-            <thead>
-              <tr><th>阶段</th><th v-if="automatic">前台样本</th><th>前台 P95</th><th>后台吞吐量</th><th>定时任务超时</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="(label, key) in (automatic ? autoStages : comparisonStages)" :key="key">
-                <th scope="row">{{ label }}</th>
-                <td v-if="automatic">{{ automatic.samples[key]?.foreground_samples ?? '—' }}</td>
-                <td>{{ formatMetric((automatic?.samples ?? comparison)[key]?.foreground_p95_ms, 'ms', '—') }}</td>
-                <td>{{ formatMetric((automatic?.samples ?? comparison)[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
-                <td :class="{ missed: (automatic?.samples ?? comparison)[key]?.periodic_misses > 0 }">{{ formatMisses((automatic?.samples ?? comparison)[key]) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-if="metricsSource?.periodic_deadline_ms" class="note">
-          定时任务每 {{ metricsSource.periodic_interval_seconds }} 秒触发一次，截止时间为 {{ metricsSource.periodic_deadline_ms }} ms。数值为「超时次数 / 已到期次数」。
-        </p>
-      </section>
+          <p class="note">{{ memory.message }}</p>
+          <button v-if="memory.reference" type="button" class="link-btn" @click="jumpToHistory(memory.reference)">
+            查看匹配实验 #{{ memory.reference.slice(0, 8) }} →
+          </button>
+        </section>
+      </aside>
 
-      <p v-if="summary?.preview" class="summary-preview">
-        最近预览 · {{ decisions[summary.preview.decision] }}。{{ summary.preview.clarification || summary.preview.reason }}
-      </p>
+      <!-- Right Column: Live UX Sandbox + Process Space + Decision Flow + Results -->
+      <div class="stage-col">
+        <!-- Live UX Sandbox (Replaces relying only on external Tkinter ball!) -->
+        <section v-if="experiment || summary" class="panel ux-sandbox" aria-label="实时体验体感舱">
+          <div class="sandbox-head">
+            <h2>{{ summary ? '本轮实验结果总览' : '实时体验体感舱' }}</h2>
+            <span
+              v-if="experiment?.foreground_response && experiment.foreground_p95_ms != null"
+              class="response-pill"
+              :style="{ '--response-color': experiment.foreground_response.color }"
+            >
+              <i></i>{{ experiment.foreground_response.label }}
+            </span>
+          </div>
 
-      <details v-show="experiment || summary" class="more">
-        <summary>指标趋势图</summary>
-        <p v-if="experiment && experiment.foreground_p95_ms != null" class="note">
-          前台完成速率 {{ formatMetric(experiment.foreground_tasks_per_second, '任务/秒') }}。P95 表示约 95% 的任务在该耗时以内完成。
-        </p>
-        <div ref="timeline" class="timeline" role="img" aria-label="前台 P95 延迟与后台吞吐量时间线"></div>
-      </details>
-    </section>
+          <dl v-if="experiment" class="metrics">
+            <div class="foreground-metric" :style="{ '--response-color': experiment.foreground_response?.color }">
+              <dt>前台延迟 (P95)</dt>
+              <dd>{{ formatMetric(experiment.foreground_p95_ms, 'ms', '采样中') }}</dd>
+            </div>
+            <div>
+              <dt>后台吞吐量</dt>
+              <dd>{{ formatMetric(experiment.background_tasks_per_second, '任务/秒', '采样中') }}</dd>
+            </div>
+            <div>
+              <dt>后台驻留内存</dt>
+              <dd>{{ formatMetric(experiment.background_memory_mb, 'MiB', '—') }}</dd>
+            </div>
+            <div>
+              <dt>定时任务超时</dt>
+              <dd :class="{ missed: experiment.periodic_misses > 0 }">{{ formatMisses(experiment, '采样中') }}</dd>
+            </div>
+          </dl>
 
-    <!-- Collapsible Raw Experiment Process Table -->
-    <details v-if="experiment" class="panel more">
-      <summary>实验进程明细表（{{ experiment.processes.length }} 个受管进程）</summary>
+          <!-- Frame-Time ECG Strip -->
+          <div v-if="experiment && recentLatencies.length" class="ecg-wrap">
+            <div class="ecg-head">
+              <span>实时帧耗时波形（最近 {{ recentLatencies.length }} 帧 · 绿 ≤35ms 流畅 / 黄 35–75ms 抖动 / 红 &gt;75ms 卡顿）</span>
+              <strong>最新 {{ recentLatencies[recentLatencies.length - 1] }} ms</strong>
+            </div>
+            <div class="ecg-bars" role="img" aria-label="前台逐帧耗时实时波形">
+              <div
+                v-for="(ms, idx) in recentLatencies"
+                :key="idx"
+                class="ecg-bar"
+                :style="{ height: Math.max(10, Math.min(100, (ms / maxRecentLatency) * 100)) + '%', background: barColor(ms) }"
+                :title="`${ms} ms`"
+              ></div>
+            </div>
+          </div>
+
+          <!-- Agent Reflection & Re-plan Contrast Banner -->
+          <div v-if="automatic?.attempt_1 && automatic?.replan" class="replan-compare">
+            <div class="replan-card fail">
+              <span class="rc-tag">策略 A · 同核降优（已自动回滚）</span>
+              <p>P95 改善 {{ automatic.attempt_1.verdict?.gain?.toFixed(1) ?? '—' }}%，但后台吞吐损失 <strong>{{ automatic.attempt_1.verdict?.loss?.toFixed(1) ?? '—' }}%</strong>（单核强抢占饿死后台）</p>
+            </div>
+            <div class="replan-arrow">→ Agent 反思重规划 →</div>
+            <div class="replan-card pass">
+              <span class="rc-tag">策略 B · 跨核隔离 CPU {{ automatic.replan.target_core }} + EcoQoS + 内存修剪</span>
+              <p v-if="automatic.replan.verdict">
+                P95 改善 <strong>{{ automatic.replan.verdict.gain?.toFixed(1) ?? '—' }}%</strong> ·
+                吞吐损失 <strong>{{ automatic.replan.verdict.loss?.toFixed(1) ?? '—' }}%</strong>
+                <template v-if="automatic.replan.verdict.memory_freed_mb > 1">
+                  · 释放物理内存 <strong>{{ automatic.replan.verdict.memory_freed_mb.toFixed(0) }} MiB</strong>
+                </template>
+              </p>
+              <p v-else>正在实时复测跨核隔离与内存修剪效果…</p>
+            </div>
+          </div>
+
+          <!-- Comparison Table -->
+          <div v-if="automatic || comparison" class="comparison">
+            <h3>{{ automatic ? '全流程对照（含策略重规划与回滚核验）' : '三阶段对照' }}</h3>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>阶段</th>
+                    <th v-if="automatic">前台样本</th>
+                    <th>前台 P95</th>
+                    <th>后台吞吐</th>
+                    <th>后台内存</th>
+                    <th>定时超时</th>
+                  </tr>
+                </thead>
+                <tbody v-if="automatic">
+                  <tr v-for="row in autoStageRows" :key="row.key" :class="row.tone">
+                    <th>{{ row.label }}</th>
+                    <td>{{ automatic.samples[row.key]?.foreground_samples ?? '—' }}</td>
+                    <td>{{ formatMetric(automatic.samples[row.key]?.foreground_p95_ms, 'ms', '—') }}</td>
+                    <td>{{ formatMetric(automatic.samples[row.key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
+                    <td>{{ formatMetric(automatic.samples[row.key]?.background_memory_mb, 'MiB', '—') }}</td>
+                    <td :class="{ missed: automatic.samples[row.key]?.periodic_misses > 0 }">{{ formatMisses(automatic.samples[row.key]) }}</td>
+                  </tr>
+                </tbody>
+                <tbody v-else>
+                  <tr v-for="(label, key) in comparisonStages" :key="key">
+                    <th>{{ label }}</th>
+                    <td>{{ formatMetric(comparison[key]?.foreground_p95_ms, 'ms', '—') }}</td>
+                    <td>{{ formatMetric(comparison[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
+                    <td>{{ formatMetric(comparison[key]?.background_memory_mb, 'MiB', '—') }}</td>
+                    <td :class="{ missed: comparison[key]?.periodic_misses > 0 }">{{ formatMisses(comparison[key]) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Trend Chart: Expanded by default during/after experiment -->
+          <div class="chart-wrap">
+            <div class="chart-head">
+              <h3>实时指标趋势（延迟 vs 后台吞吐）</h3>
+              <span v-if="experiment?.foreground_tasks_per_second" class="note">
+                前台速率 {{ experiment.foreground_tasks_per_second }} 任务/秒
+              </span>
+            </div>
+            <div ref="timeline" class="timeline" role="img" aria-label="前台 P95 延迟与后台吞吐量时间线"></div>
+          </div>
+        </section>
+
+        <!-- Process Space & Core Heatmap -->
+        <ProcessSpace
+          :process-snapshot="processSnapshot"
+          :experiment="experiment"
+          :proposal="proposal"
+          :trial="trial"
+          :connected="connected"
+        />
+
+        <!-- 6-Step Agent Decision Flow -->
+        <DecisionFlow
+          :round="experiment"
+          :auto="proposal || busy === 'preview' || previewError ? null : automatic"
+          :plan="proposal ?? (!previewError && !busy ? summary?.preview : null)"
+          :trial="trial"
+          :busy="busy"
+          :error="previewError || error"
+          :connected="connected"
+          :engines="agents"
+          :priorities="priorityLabels"
+          :decisions="decisions"
+        />
+      </div>
+    </div>
+
+    <!-- Experiment History Tab -->
+    <div v-show="activeTab === 'history'">
+      <ExperimentHistory ref="archivePanel" :revision="archiveRevision" :decisions="decisions" :priorities="priorityLabels" />
+    </div>
+
+    <!-- Managed Processes Detail Tab -->
+    <section v-if="activeTab === 'processes' && experiment" class="panel">
+      <h2>受管实验进程明细（{{ experiment.processes.length }} 个）</h2>
       <div class="table-scroll">
         <table>
-          <thead><tr><th>角色</th><th>名称</th><th>PID</th><th>创建时间</th><th>逻辑核心</th><th>单核 CPU</th><th>整机 CPU</th><th>驻留内存</th><th>原始优先级</th><th>读回优先级</th><th>建议</th><th>状态</th></tr></thead>
+          <thead>
+            <tr>
+              <th>角色</th><th>PID</th><th>核心</th><th>单核 CPU</th><th>驻留内存</th>
+              <th>CPU 优先级</th><th>内存优先级</th><th>EcoQoS</th><th>状态</th>
+            </tr>
+          </thead>
           <tbody>
             <tr
               v-for="row in experiment.processes"
@@ -628,24 +835,19 @@ onUnmounted(() => {
               :class="{ target: row.running && targets.get(row.pid)?.created_at === row.created_at }"
             >
               <td>{{ processRoles[row.role] ?? row.role }}</td>
-              <td>{{ row.name }}</td>
               <td>{{ row.pid }}</td>
-              <td>{{ new Date(row.created_at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3 }) }}</td>
-              <td>{{ row.core }}</td>
+              <td>CPU {{ row.core }}<span v-if="row.original_core != null && row.core !== row.original_core" class="note"> (原 {{ row.original_core }})</span></td>
               <td>{{ row.cpu_percent == null ? '—' : `${row.cpu_percent.toFixed(1)}%` }}</td>
-              <td>{{ row.cpu_percent == null || !processSnapshot?.logical_cpus ? '—' : `${(row.cpu_percent / processSnapshot.logical_cpus).toFixed(1)}%` }}</td>
               <td>{{ formatMetric(row.memory_mb, 'MiB', '—') }}</td>
-              <td>{{ row.original_priority }}</td>
-              <td>{{ row.priority ?? '—' }}</td>
-              <td>{{ row.running && targets.get(row.pid)?.created_at === row.created_at ? targets.get(row.pid).suggested_priority : '—' }}</td>
+              <td>{{ priorityLabels[row.priority] ?? row.priority ?? '—' }}</td>
+              <td>{{ memPriorityLabels[row.memory_priority] ?? row.memory_priority ?? '—' }}</td>
+              <td>{{ row.eco_qos ? '已开启' : '关闭' }}</td>
               <td>{{ row.running ? '运行中' : '已退出' }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p class="note">同时展示单核满载（100%）与整机归一化（÷ {{ processSnapshot?.logical_cpus ?? '—' }} 逻辑核心）两种 CPU 口径，与上方「实时进程空间」完全对齐。驻留内存含共享页，各进程数值相加可能重复计数。</p>
-    </details>
-    <ExperimentHistory ref="archivePanel" :revision="archiveRevision" :decisions="decisions" :priorities="priorityLabels" />
+    </section>
   </main>
 </template>
 
@@ -653,509 +855,164 @@ onUnmounted(() => {
 :root {
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   color: #111827;
-  background: #f4f6f9;
+  background: #f1f5f9;
 }
 
-body {
-  margin: 0;
-}
+body { margin: 0; }
 
 main {
-  width: min(1060px, calc(100% - 36px));
-  margin: 28px auto 48px;
+  width: min(1380px, calc(100% - 32px));
+  margin: 18px auto 40px;
 }
 
 .top-header {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
+  align-items: center;
   flex-wrap: wrap;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
 
-.brand-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+.brand-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+h1 { margin: 0; font-size: 1.55rem; font-weight: 800; letter-spacing: -0.02em; color: #0f172a; }
+.brand-tag { font-size: 0.78rem; font-weight: 600; color: #0f766e; background: #ccfbf1; padding: 3px 10px; border-radius: 999px; }
+.subtitle { margin: 4px 0 0; color: #64748b; font-size: 0.86rem; }
+
+.header-right { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.nav-tabs { display: inline-flex; padding: 3px; background: #e2e8f0; border-radius: 999px; gap: 2px; }
+.nav-tabs button { min-height: 32px; padding: 4px 14px; border: none; border-radius: 999px; background: transparent; color: #475569; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
+.nav-tabs button.active { background: #fff; color: #0f172a; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1); }
+
+.status-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.status, .cap-badge { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 5px 11px; font-size: 0.78rem; font-weight: 600; background: #e2e8f0; color: #475569; }
+.status.online { background: #dcfce7; color: #166534; }
+.cap-badge.ready { background: #eff6ff; color: #1d4ed8; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+.workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(340px, 410px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
 }
 
-h1 {
-  margin: 0;
-  font-size: clamp(1.5rem, 3.5vw, 1.95rem);
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: #0f172a;
-}
-
-.brand-tag {
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: #0f766e;
-  background: #e6f7f5;
-  padding: 4px 10px;
-  border-radius: 999px;
-}
-
-.subtitle {
-  margin: 6px 0 0;
-  color: #64748b;
-  font-size: 0.92rem;
-}
-
-h2 {
-  margin: 0 0 12px;
-  font-size: 1.15rem;
-  color: #111827;
-}
-
-h3 {
-  margin: 0;
-  font-size: 1.02rem;
-  color: #1e293b;
-}
-
-p {
-  color: #475569;
-  margin: 8px 0;
-}
-
-.status {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border-radius: 999px;
-  padding: 7px 14px;
-  font-size: 0.85rem;
-  font-weight: 600;
-  background: #e2e8f0;
-  color: #475569;
-}
-
-.status.online {
-  background: #dcfce7;
-  color: #166534;
-}
-
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: currentColor;
-}
+.control-col { display: flex; flex-direction: column; gap: 14px; position: sticky; top: 14px; }
+.stage-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 
 .panel {
-  margin-bottom: 16px;
-  padding: 20px 24px;
-  border: 1px solid #e4e9ee;
-  border-radius: 16px;
-  background: #ffffff;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
-}
-
-.workflow-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
-.workflow h2 {
-  margin-bottom: 4px;
-}
-
-.stage-hint {
-  margin: 0;
-  font-size: 0.9rem;
-  color: #64748b;
-}
-
-.stepper {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.stepper li {
-  font-size: 0.78rem;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: #f1f5f9;
-  color: #64748b;
-  font-weight: 500;
-}
-
-.stepper li.current {
-  background: #111827;
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.stepper li.done {
-  background: #e6f7f5;
-  color: #0f766e;
-}
-
-.intent-form {
-  margin-top: 16px;
-}
-
-.intent-form label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: #1e293b;
-}
-
-.intent-entry {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.intent-entry input {
-  flex: 1 1 18rem;
-  min-width: 0;
-}
-
-.intent-presets {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.preset-label {
-  font-size: 0.8rem;
-  color: #94a3b8;
-}
-
-.preset-chip {
-  min-height: 28px;
-  padding: 3px 11px;
-  border-radius: 999px;
+  padding: 18px 20px;
   border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  color: #475569;
-  font-size: 0.8rem;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.preset-chip:hover:enabled {
-  border-color: #94a3b8;
+  border-radius: 14px;
   background: #ffffff;
-  color: #111827;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
 }
 
-.controls {
-  margin-top: 16px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: center;
-}
+h2 { margin: 0 0 8px; font-size: 1.08rem; color: #0f172a; }
+h3 { margin: 0 0 8px; font-size: 0.95rem; color: #1e293b; }
+p { color: #475569; margin: 6px 0; font-size: 0.88rem; }
 
-button,
-select,
-input {
-  box-sizing: border-box;
-  font: inherit;
-  min-height: 40px;
-  padding: 8px 14px;
-  border: 1px solid #cbd5e1;
-  border-radius: 10px;
-}
+.workflow-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.stage-hint { font-size: 0.84rem; color: #64748b; line-height: 1.5; }
+.stepper { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; flex-wrap: wrap; }
+.stepper li { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #f1f5f9; color: #64748b; font-weight: 500; }
+.stepper li.current { background: #0f172a; color: #fff; font-weight: 600; }
+.stepper li.done { background: #dcfce7; color: #166534; }
 
-button {
-  background: #0f766e;
-  color: #ffffff;
-  border-color: #0f766e;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
-}
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+button, select, input { box-sizing: border-box; font: inherit; min-height: 36px; padding: 6px 12px; border: 1px solid #cbd5e1; border-radius: 9px; font-size: 0.86rem; }
+button { background: #0f766e; color: #fff; border-color: #0f766e; font-weight: 600; cursor: pointer; transition: filter 0.15s ease; }
+button:hover:enabled { filter: brightness(0.94); }
+button.hero-btn { flex: 1 1 100%; background: linear-gradient(135deg, #0f766e, #2563eb); border: none; color: #fff; min-height: 40px; }
+button.primary-alt { flex: 1 1 auto; background: #0f172a; border-color: #0f172a; color: #fff; }
+button.secondary, select, input { background: #fff; color: #1e293b; border-color: #cbd5e1; }
+button.quiet:enabled { background: transparent; border-color: #e2e8f0; color: #64748b; font-weight: 500; }
+button.quiet:hover:enabled { color: #dc2626; border-color: #fecaca; background: #fef2f2; }
+button.mini-btn { min-height: 28px; padding: 2px 10px; font-size: 12px; }
+button.link-btn { background: transparent; border: none; color: #0f766e; padding: 2px 0; min-height: auto; font-size: 0.84rem; text-decoration: underline; }
+button:disabled, select:disabled, input:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; cursor: default; }
 
-button:hover:enabled {
-  filter: brightness(0.95);
-}
+.sandbox-settings { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #e2e8f0; font-size: 12.5px; color: #64748b; }
+.sandbox-settings summary { cursor: pointer; font-weight: 600; color: #475569; }
+.settings-grid { display: grid; gap: 8px; margin-top: 8px; }
+.settings-grid label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.settings-grid .check-row { justify-content: flex-start; cursor: pointer; }
+.settings-grid .check-row input { min-height: auto; padding: 0; accent-color: #0f766e; }
+.settings-grid select { min-height: 30px; padding: 2px 8px; font-size: 12.5px; }
 
-button.primary-alt {
-  background: #111827;
-  border-color: #111827;
-  color: #ffffff;
-}
+.intent-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #edf1f5; }
+.intent-form label { display: block; margin-bottom: 6px; font-size: 0.85rem; font-weight: 600; color: #1e293b; }
+.intent-entry { display: flex; gap: 6px; }
+.intent-entry input { flex: 1 1 auto; min-width: 0; }
+.intent-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.preset-chip { min-height: 26px; padding: 2px 10px; border-radius: 999px; border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; font-size: 12px; font-weight: 500; }
+.preset-chip:hover:enabled { border-color: #0f766e; color: #0f766e; background: #f0fdfa; }
 
-button.secondary,
-select,
-input {
-  background: #ffffff;
-  color: #1e293b;
-  border-color: #cbd5e1;
-}
+.sampling { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12.5px; color: #475569; font-variant-numeric: tabular-nums; }
+.sampling progress { flex: 1; accent-color: #0f766e; }
+.busy-msg { font-size: 0.84rem; color: #0f766e; font-weight: 600; }
+.error { color: #be123c; font-weight: 600; font-size: 0.84rem; }
+.note { font-size: 0.8rem; color: #64748b; }
 
-button.quiet:enabled {
-  background: transparent;
-  border-color: #e2e8f0;
-  color: #64748b;
-  font-weight: 500;
-}
+.strategy-panel { background: #f6fbfa; border-color: #cceae4; }
+.strategy-header, .trial-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.engine-badge { font-size: 11px; font-weight: 600; color: #0f766e; background: #fff; border: 1px solid #cceae4; padding: 2px 8px; border-radius: 999px; }
+.decision-pill { display: inline-block; padding: 4px 10px; border-radius: 8px; background: #0f766e; color: #fff; font-weight: 600; font-size: 0.84rem; }
+.action-chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+.action-chip { font-size: 11.5px; font-weight: 600; padding: 3px 8px; border-radius: 6px; background: #ede9fe; color: #5b21b6; }
+.reason-text { color: #334155; line-height: 1.5; }
+.clarify-box { padding: 8px 10px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; }
+.strategy-options { margin-top: 10px; }
+.trial-verdict { color: #0f172a; font-weight: 600; }
+.trial-checks { margin: 6px 0; padding-inline-start: 1.2rem; font-size: 0.84rem; }
+.memory-panel { background: #f8fafc; }
+.memory-stat { color: #1e293b; font-size: 0.84rem; }
 
-button.quiet:hover:enabled {
-  color: #dc2626;
-  border-color: #fecaca;
-  background: #fef2f2;
-}
+/* Live UX Sandbox */
+.sandbox-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.response-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 12px; font-weight: 600; color: #1e293b; }
+.response-pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--response-color, #94a3b8); }
 
-button:disabled,
-select:disabled,
-input:disabled {
-  background: #f1f5f9;
-  color: #94a3b8;
-  border-color: #e2e8f0;
-  cursor: default;
-}
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 0 0 12px; }
+.metrics div { padding: 10px 12px; border-radius: 10px; background: #f8fafc; border: 1px solid #e2e8f0; }
+.metrics dt { font-size: 11.5px; color: #64748b; }
+.metrics dd { margin: 4px 0 0; font-size: 1.12rem; font-weight: 700; color: #0f172a; font-variant-numeric: tabular-nums; }
+.metrics .foreground-metric { border-inline-start: 4px solid var(--response-color, #cbd5e1); }
+.missed { color: #be123c !important; font-weight: 700; }
 
-:focus-visible {
-  outline: 2px solid #2563eb;
-  outline-offset: 2px;
-}
+.ecg-wrap { padding: 10px 12px; border-radius: 10px; background: #0f172a; color: #cbd5e1; margin-bottom: 12px; }
+.ecg-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; margin-bottom: 8px; gap: 8px; flex-wrap: wrap; }
+.ecg-head strong { color: #f8fafc; font-variant-numeric: tabular-nums; }
+.ecg-bars { display: flex; align-items: flex-end; gap: 3px; height: 52px; }
+.ecg-bar { flex: 1; min-width: 3px; border-radius: 2px 2px 0 0; transition: height 0.25s ease, background 0.25s ease; }
 
-.pressure-setting {
-  margin-left: auto;
-  font-size: 0.86rem;
-  color: #64748b;
-}
+.replan-compare { display: grid; grid-template-columns: 1fr auto 1fr; gap: 10px; align-items: center; margin-bottom: 12px; }
+.replan-card { padding: 10px 12px; border-radius: 10px; font-size: 12.5px; }
+.replan-card.fail { background: #fffbeb; border: 1px solid #fde68a; }
+.replan-card.pass { background: #ecfdf5; border: 1px solid #a7f3d0; }
+.rc-tag { display: inline-block; font-size: 11px; font-weight: 700; margin-bottom: 4px; color: #0f172a; }
+.replan-card p { margin: 0; font-size: 12.5px; color: #334155; }
+.replan-arrow { font-size: 11.5px; font-weight: 700; color: #7c3aed; text-align: center; }
 
-.pressure-setting summary {
-  cursor: pointer;
-  font-weight: 500;
-}
+.comparison { margin-top: 10px; }
+.comparison tr.warn { background: #fffbeb; }
+.comparison tr.good { background: #ecfdf5; }
+.chart-wrap { margin-top: 14px; padding-top: 12px; border-top: 1px solid #edf1f5; }
+.chart-head { display: flex; justify-content: space-between; align-items: center; }
+.timeline { height: 220px; width: 100%; }
 
-.pressure-setting label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
+.table-scroll { overflow: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid #edf1f5; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.comparison tbody th { white-space: normal; min-width: 112px; }
+th { color: #475569; font-weight: 600; }
+.target { background: #ecfdf5; }
+.more summary { cursor: pointer; font-weight: 600; font-size: 0.85rem; color: #475569; }
 
-.sampling {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-  font-size: 0.86rem;
-  color: #475569;
-  font-variant-numeric: tabular-nums;
-}
-
-.sampling progress {
-  width: min(14rem, 60%);
-  accent-color: #0f766e;
-}
-
-.busy-msg {
-  font-size: 0.88rem;
-  color: #0f766e;
-  font-weight: 500;
-}
-
-.error {
-  color: #be123c;
-  font-weight: 500;
-}
-
-.metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
-  gap: 12px;
-  margin: 0;
-}
-
-.metrics div {
-  display: grid;
-  align-content: start;
-  gap: 6px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: #f8fafc;
-  border: 1px solid #edf1f5;
-}
-
-.metrics dt,
-.note {
-  font-size: 0.85rem;
-  color: #64748b;
-}
-
-.metrics dd {
-  margin: 0;
-  font-size: 1.25rem;
-  font-weight: 700;
-  color: #111827;
-  font-variant-numeric: tabular-nums;
-}
-
-.metrics .foreground-metric {
-  border-inline-start: 4px solid var(--response-color, #cbd5e1);
-  transition: border-color 0.2s ease;
-}
-
-.response-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: #475569;
-  font-size: 0.84rem;
-}
-
-.response-label::before {
-  content: '';
-  width: 0.6rem;
-  height: 0.6rem;
-  border-radius: 50%;
-  background: var(--response-color);
-  transition: background 0.2s ease;
-}
-
-.strategy {
-  margin-top: 16px;
-  padding: 16px 18px;
-  border: 1px solid #dceee9;
-  border-radius: 12px;
-  background: #f6fbfa;
-}
-
-.strategy-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 6px;
-}
-
-.engine-badge {
-  font-size: 0.76rem;
-  font-weight: 600;
-  color: #0f766e;
-  background: #ffffff;
-  border: 1px solid #cceae4;
-  padding: 2px 9px;
-  border-radius: 999px;
-}
-
-.strategy-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-
-.strategy-result p {
-  margin-bottom: 0;
-}
-
-.strategy-decision strong {
-  color: #0f172a;
-}
-
-.comparison {
-  margin-top: 18px;
-}
-
-.comparison tbody th {
-  font-weight: 600;
-}
-
-.comparison td {
-  font-variant-numeric: tabular-nums;
-}
-
-.missed {
-  color: #be123c;
-  font-weight: 700;
-}
-
-.more {
-  margin-top: 14px;
-}
-
-.more > summary {
-  color: #475569;
-  cursor: pointer;
-  font-weight: 600;
-  font-size: 0.92rem;
-}
-
-.trial-verdict {
-  color: #111827;
-  font-weight: 600;
-}
-
-.trial-actions,
-.trial-checks {
-  margin: 8px 0;
-  padding-inline-start: 1.4rem;
-}
-
-.summary-preview {
-  margin-top: 12px;
-}
-
-.timeline {
-  height: 300px;
-  margin-top: 12px;
-}
-
-.table-scroll {
-  overflow: auto;
-  margin-top: 8px;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  white-space: nowrap;
-  font-size: 0.88rem;
-}
-
-th,
-td {
-  text-align: left;
-  padding: 10px;
-  border-bottom: 1px solid #edf1f5;
-}
-
-th {
-  color: #475569;
-  font-size: 0.82rem;
-  font-weight: 600;
-}
-
-.target {
-  background: #ecfdf5;
-}
-
-@media (max-width: 640px) {
-  main {
-    width: calc(100% - 20px);
-    margin: 18px auto 32px;
-  }
-  .panel {
-    padding: 16px;
-  }
-  .timeline {
-    height: 250px;
-  }
-  .pressure-setting {
-    margin-left: 0;
-  }
+@media (max-width: 1024px) {
+  .workbench-grid { grid-template-columns: 1fr; }
+  .control-col { position: static; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .replan-compare { grid-template-columns: 1fr; }
 }
 </style>

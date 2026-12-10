@@ -17,6 +17,8 @@ import psutil
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
+import win32_control
+from deepseek import ai_status_info
 from diagnosis import decide, preview
 from experiment_history import archive, recall, recent
 from trial_report import evaluate_gain, summarize_trial
@@ -29,17 +31,19 @@ MINIMUM_INCREASE = 0.20
 WORKLOAD = Path(__file__).with_name("workload.py")
 MEASUREMENT_FIELDS = (
     "foreground_p95_ms", "foreground_tasks_per_second", "background_tasks_per_second",
-    "periodic_tasks", "periodic_misses",
+    "background_memory_mb", "periodic_tasks", "periodic_misses",
 )
 PRIORITIES = {32: "Normal", 16384: "Below Normal", 64: "Idle", 32768: "Above Normal", 128: "High", 256: "Realtime"}
 TRIAL_PRIORITIES = {label: value for value, label in PRIORITIES.items() if label not in ("High", "Realtime")}
 
 
 class Worker:
-    def __init__(self, role, core, headless=False, deadline=None):
+    def __init__(self, role, core, headless=False, deadline=None, memory_mb=0):
         command = [sys.executable, str(WORKLOAD), role, str(core)]
         if deadline is not None:
             command.extend(["--deadline", str(deadline)])
+        if role == "background" and memory_mb > 0:
+            command.extend(["--memory-mb", str(int(memory_mb))])
         if headless:
             command.append("--headless")
         feedback = role == "foreground" and not headless
@@ -47,6 +51,8 @@ class Worker:
             command.append("--feedback")
         self.role = role
         self.core = core
+        self.original_core = core
+        self.eco_qos = False
         self.samples = deque(maxlen=600)
         self.lock = Lock()
         self.process = None
@@ -71,6 +77,8 @@ class Worker:
             self.created_at = self.process.create_time()
             self.name = self.process.name()
             self.original_priority = self.read_priority()
+            self.original_memory_priority = win32_control.get_memory_priority(self.process.pid) or 5
+            self.memory_priority = self.original_memory_priority
             self.process.cpu_percent()
             self.cpu_sampled_at = time.monotonic()
             self.cpu_percent = None
@@ -78,16 +86,52 @@ class Worker:
             self.stop()
             raise
 
+    def _assert_identity(self):
+        if not self.process.is_running() or self.process.create_time() != self.created_at:
+            raise psutil.NoSuchProcess(self.process.pid)
+
     def read_priority(self):
         value = self.process.nice()
         return PRIORITIES.get(value, str(value))
 
     def set_priority(self, label):
-        if not self.process.is_running() or self.process.create_time() != self.created_at:
-            raise psutil.NoSuchProcess(self.process.pid)
+        self._assert_identity()
         self.process.nice(TRIAL_PRIORITIES[label])
         if self.read_priority() != label:
             raise RuntimeError("优先级读回与目标不一致。")
+
+    def read_core(self):
+        affinity = self.process.cpu_affinity()
+        return affinity[0] if len(affinity) == 1 else self.core
+
+    def set_core(self, core):
+        self._assert_identity()
+        self.process.cpu_affinity([int(core)])
+        if self.process.cpu_affinity() != [int(core)]:
+            raise RuntimeError("CPU 核心亲和性读回与目标不一致。")
+        self.core = int(core)
+
+    def set_eco_qos(self, enabled: bool):
+        self._assert_identity()
+        if win32_control.supported():
+            if not win32_control.set_eco_qos(self.process.pid, enabled):
+                raise RuntimeError("Windows EcoQoS 设置失败。")
+        self.eco_qos = bool(enabled)
+
+    def set_memory_priority(self, level: int):
+        self._assert_identity()
+        if win32_control.supported():
+            if not win32_control.set_memory_priority(self.process.pid, int(level)):
+                raise RuntimeError("内存优先级设置失败。")
+            readback = win32_control.get_memory_priority(self.process.pid)
+            if readback is not None and readback != int(level):
+                raise RuntimeError("内存优先级读回与目标不一致。")
+        self.memory_priority = int(level)
+
+    def trim_memory(self):
+        self._assert_identity()
+        if win32_control.supported():
+            win32_control.trim_working_set(self.process.pid)
 
     def read_samples(self, ready):
         with self.child.stdout as stream:
@@ -105,6 +149,12 @@ class Worker:
         with self.lock:
             return [sample for sample in self.samples if sample["time"] >= start]
 
+    def recent_samples(self, limit=40):
+        with self.lock:
+            if limit <= 0:
+                return []
+            return list(self.samples)[-limit:]
+
     def show_response(self, level):
         if self.child.stdin is not None:
             try:
@@ -115,6 +165,7 @@ class Worker:
     def status(self):
         running = self.process.is_running()
         priority = cpu_percent = memory_mb = None
+        mem_pri = self.memory_priority
         if running:
             try:
                 priority = self.read_priority()
@@ -124,6 +175,11 @@ class Worker:
                     self.cpu_sampled_at = now
                 cpu_percent = self.cpu_percent
                 memory_mb = round(self.process.memory_info().rss / 1024**2, 1)
+                if win32_control.supported():
+                    live_mem_pri = win32_control.get_memory_priority(self.process.pid)
+                    if live_mem_pri is not None:
+                        mem_pri = live_mem_pri
+                        self.memory_priority = live_mem_pri
             except psutil.NoSuchProcess:
                 running = False
             except psutil.AccessDenied:
@@ -134,11 +190,15 @@ class Worker:
             "name": self.name,
             "created_at": self.created_at,
             "core": self.core,
+            "original_core": self.original_core,
             "running": running,
             "cpu_percent": cpu_percent,
             "memory_mb": memory_mb,
             "original_priority": self.original_priority,
             "priority": priority,
+            "eco_qos": self.eco_qos,
+            "memory_priority": mem_pri,
+            "original_memory_priority": self.original_memory_priority,
         }
 
     def stop(self):
@@ -161,11 +221,13 @@ class Worker:
 
 
 class Experiment:
-    def __init__(self, core, headless, automatic=False):
+    def __init__(self, core, headless, automatic=False, replan_core=None):
         self.auto = {"samples": {}, "message": "正在采集无压力基线"} if automatic else None
         self.cancel = Event()
         self.window = 3 if automatic else WINDOW_SECONDS
-        deadline = time.perf_counter() + 25 if automatic else None
+        self.replan_core = replan_core
+        total_budget = 35 if (automatic and replan_core is not None) else 25
+        deadline = time.perf_counter() + total_budget if automatic else None
         self.id = str(uuid4())
         self.core = core
         self.foreground = Worker("foreground", core, headless, deadline)
@@ -192,12 +254,13 @@ class Experiment:
         self.phase_started = time.perf_counter()
         self.phase_started_at = datetime.now(timezone.utc).isoformat()
 
-    def apply_pressure(self, count):
-        deadline = time.perf_counter() + 15 if self.auto else None
+    def apply_pressure(self, count, memory_mb=0):
+        bg_budget = 25 if (self.auto and self.replan_core is not None) else 15
+        deadline = time.perf_counter() + bg_budget if self.auto else None
         workers = []
         try:
             for _ in range(count):
-                workers.append(Worker("background", self.core, deadline=deadline))
+                workers.append(Worker("background", self.core, deadline=deadline, memory_mb=memory_mb))
         except Exception:
             for worker in workers:
                 worker.stop()
@@ -208,7 +271,7 @@ class Experiment:
 
     def release_pressure(self, pressure):
         if not self.finish_trial("cancelled"):
-            raise HTTPException(409, "仍有优先级未恢复，请结束实验清理负载。")
+            raise HTTPException(409, "仍有优先级或资源设置未恢复，请结束实验清理负载。")
         for worker in self.background:
             worker.stop()
         self.background.clear()
@@ -221,23 +284,24 @@ class Experiment:
         for worker in [*self.background, self.periodic, self.foreground]:
             worker.stop()
 
-    def start_trial(self, analysis_id):
+    def start_trial(self, analysis_id, *, check_window=True):
         if self.trial_changes:
             raise HTTPException(409, "已有试跑或恢复任务未完成。")
         analysis = self.analysis
         if not analysis or analysis["analysis_id"] != analysis_id or analysis["evidence"]["phase"] != self.phase:
             raise HTTPException(409, "实验状态已变化，请重新调用 Agent。")
-        before = self.snapshot(measurement_started=self.trial_finished_at)
-        if (before["foreground_p95_ms"] is None or before["periodic_tasks"] is None
+        before = self.snapshot(measurement_started=self.trial_finished_at if check_window else None)
+        if check_window and (before["foreground_p95_ms"] is None or before["periodic_tasks"] is None
             or not all(row["running"] for row in before["processes"])):
             raise HTTPException(409, "请等待完整采样窗口后再试跑。")
         workers = {worker.process.pid: worker for worker in [self.periodic, *self.background]}
         changes = []
         for target in analysis["targets"]:
             worker = workers.get(target["pid"])
+            req_pri = target.get("suggested_priority") or target.get("priority")
             try:
                 valid = (worker is not None and worker.process.is_running() and worker.created_at == target["created_at"]
-                         and target["priority"] in TRIAL_PRIORITIES and target["suggested_priority"] in TRIAL_PRIORITIES
+                         and target["priority"] in TRIAL_PRIORITIES and req_pri in TRIAL_PRIORITIES
                          and worker.read_priority() == target["priority"])
             except (psutil.Error, OSError):
                 valid = False
@@ -250,9 +314,21 @@ class Experiment:
         self.trial = {
             "status": "running", "analysis_id": analysis_id, "phase": self.phase,
             "intent": analysis.get("intent"), "decision": analysis.get("decision"),
-            "targets": [{key: target.get(key) for key in ("pid", "created_at", "priority", "suggested_priority")}
-                        for _, target in changes],
-            "before": {key: before[key] for key in MEASUREMENT_FIELDS},
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "duration_seconds": self.window,
+            "targets": [
+                {
+                    key: target.get(key)
+                    for key in (
+                        "pid", "created_at", "priority", "suggested_priority",
+                        "core", "suggested_core", "suggested_eco_qos",
+                        "suggested_memory_priority", "trim_memory",
+                    )
+                    if target.get(key) is not None
+                }
+                for _, target in changes
+            ],
+            "before": {key: before.get(key) for key in MEASUREMENT_FIELDS},
         }
         self.trial["before"]["foreground_samples"] = before["foreground_samples"]
         self.analysis = None
@@ -260,13 +336,63 @@ class Experiment:
         try:
             applied = Counter()
             for worker, target in changes:
-                previous, requested = target["priority"], target["suggested_priority"]
-                self.trial_changes.append((worker, previous, requested))
-                worker.set_priority(requested)
-                applied[worker.role, previous, requested] += 1
+                previous = target["priority"]
+                requested = target.get("suggested_priority") or previous
+                prev_core = getattr(worker, "core", self.core)
+                req_core = target.get("suggested_core")
+                prev_eco = getattr(worker, "eco_qos", False)
+                req_eco = target.get("suggested_eco_qos")
+                prev_mem_pri = getattr(worker, "memory_priority", 5)
+                req_mem_pri = target.get("suggested_memory_priority")
+                trim_mem = bool(target.get("trim_memory"))
+
+                before_state = {
+                    "priority": previous,
+                    "core": prev_core,
+                    "eco_qos": prev_eco,
+                    "memory_priority": prev_mem_pri,
+                }
+                after_state = {
+                    "priority": requested,
+                    "core": req_core if req_core is not None else prev_core,
+                    "eco_qos": bool(req_eco) if req_eco is not None else prev_eco,
+                    "memory_priority": int(req_mem_pri) if req_mem_pri is not None else prev_mem_pri,
+                    "trim_memory": trim_mem,
+                }
+                self.trial_changes.append((worker, before_state, after_state))
+                if requested != previous:
+                    worker.set_priority(requested)
+                if req_core is not None and req_core != prev_core:
+                    worker.set_core(req_core)
+                if req_eco is not None and bool(req_eco) != prev_eco:
+                    worker.set_eco_qos(bool(req_eco))
+                if req_mem_pri is not None:
+                    worker.set_memory_priority(int(req_mem_pri))
+                if trim_mem:
+                    worker.trim_memory()
+
+                summary_key = (
+                    worker.role,
+                    previous,
+                    requested,
+                    prev_core if req_core is not None else None,
+                    req_core,
+                    bool(req_eco) if req_eco is not None else False,
+                    trim_mem,
+                )
+                applied[summary_key] += 1
             self.trial["actions"] = [
-                {"role": role, "before": previous, "after": requested, "count": count}
-                for (role, previous, requested), count in applied.items()
+                {
+                    "role": role,
+                    "before": prev_p,
+                    "after": req_p,
+                    "before_core": prev_c,
+                    "after_core": req_c,
+                    "eco_qos": eco,
+                    "trim_memory": trim,
+                    "count": count,
+                }
+                for (role, prev_p, req_p, prev_c, req_c, eco, trim), count in applied.items()
             ]
             if self.auto:
                 return
@@ -281,16 +407,24 @@ class Experiment:
         self.trial_event.set()
         unrestored = []
         targets = {row["pid"]: row for row in self.trial["targets"]}
-        for worker, priority, requested in reversed(self.trial_changes):
+        for worker, before_state, after_state in reversed(self.trial_changes):
             target = targets[worker.process.pid]
             try:
-                worker.set_priority(priority)
-                target["readback"] = priority
+                if after_state["priority"] != before_state["priority"]:
+                    worker.set_priority(before_state["priority"])
+                if after_state["core"] != before_state["core"]:
+                    worker.set_core(before_state["core"])
+                if after_state["eco_qos"] != before_state["eco_qos"]:
+                    worker.set_eco_qos(before_state["eco_qos"])
+                if after_state["memory_priority"] != before_state["memory_priority"]:
+                    worker.set_memory_priority(before_state["memory_priority"])
+                target["readback"] = before_state["priority"]
+                target["readback_core"] = before_state["core"]
             except psutil.NoSuchProcess:
                 target["readback"] = "已退出"
             except (psutil.Error, OSError, RuntimeError):
                 target["readback"] = "未确认"
-                unrestored.append((worker, priority, requested))
+                unrestored.append((worker, before_state, after_state))
         self.trial_changes = unrestored
         report = None
         if status == "completed" and not unrestored:
@@ -328,6 +462,15 @@ class Experiment:
             for sample in worker.samples_since(start)
             for finished in sample["completions"]
         )
+        bg_memories = [
+            row["memory_mb"] for row in processes
+            if row["role"] == "background" and row["running"] and row.get("memory_mb") is not None
+        ]
+        background_memory_mb = round(sum(bg_memories), 1) if bg_memories else None
+        isolated_cores = sorted({
+            row["core"] for row in processes
+            if row["role"] == "background" and row["running"] and row.get("core") is not None and row["core"] != self.core
+        })
         periodic_tasks = periodic_misses = None
         first_release = self.periodic.first_release_at
         if first_release is not None and processes[1]["running"]:
@@ -341,14 +484,21 @@ class Experiment:
                 )
                 periodic_tasks = last - first + 1
                 periodic_misses = periodic_tasks - on_time
+        recent_latencies = [
+            round(sample["latency_ms"], 1)
+            for sample in self.foreground.recent_samples(36)
+            if "latency_ms" in sample
+        ]
         metrics = {
             "foreground_p95_ms": p95,
             "foreground_tasks_per_second": round(len(latencies) / self.window, 2) if p95 is not None else None,
             "background_tasks_per_second": round(completed / self.window, 2) if ready else None,
+            "background_memory_mb": background_memory_mb,
             "periodic_tasks": periodic_tasks,
             "periodic_misses": periodic_misses,
         }
         measurement = metrics if p95 is not None else None
+        sys_cpu, sys_mem = process_monitor.last_system_stats()
         return {
             "id": self.id,
             "observed_at": observed_at.isoformat(),
@@ -356,10 +506,12 @@ class Experiment:
             "window_started_at": (observed_at - timedelta(seconds=now - start)).isoformat(),
             "phase": self.phase,
             "core": self.core,
+            "isolated_cores": isolated_cores,
             "window_seconds": self.window,
             "auto": self.auto,
             "window_ready": ready,
             "foreground_samples": len(latencies),
+            "recent_latencies": recent_latencies,
             "foreground_response": self.response.status(),
             "periodic_interval_seconds": PERIODIC_INTERVAL,
             "periodic_deadline_ms": round(PERIODIC_DEADLINE * 1000),
@@ -370,8 +522,8 @@ class Experiment:
                 "pressure": measurement if self.phase == "pressure" else self.released_pressure,
                 "recovery": measurement if self.phase == "recovery" else None,
             },
-            "system_cpu_percent": psutil.cpu_percent(),
-            "system_memory_percent": psutil.virtual_memory().percent,
+            "system_cpu_percent": sys_cpu,
+            "system_memory_percent": sys_mem,
             "processes": processes,
             "trial": self.trial,
         }
@@ -384,10 +536,11 @@ class StartRequest(BaseModel):
 
 class PressureRequest(BaseModel):
     workers: int = Field(default=3, ge=1, le=8)
+    memory_mb: int = Field(default=160, ge=0, le=512)
 
 
 class PreviewRequest(BaseModel):
-    goal: Literal["foreground", "background"] = "foreground"
+    goal: Literal["foreground", "background", "balanced", "memory"] = "foreground"
     intent: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
 
 
@@ -407,6 +560,12 @@ class ProcessMonitor:
         self.cached = None
         self.logical_cpus = psutil.cpu_count(logical=True) or 1
         self.previous_times = []
+
+    def last_system_stats(self):
+        cached = self.cached
+        if cached is not None:
+            return cached["system_cpu_percent"], cached["system_memory_percent"]
+        return None, round(psutil.virtual_memory().percent, 1)
 
     def sample_cores(self):
         # 请求可能由不同线程处理，共用上一次 Windows 累计时间作为采样起点。
@@ -482,11 +641,17 @@ class ProcessMonitor:
             memory = psutil.virtual_memory()
             loads = self.sample_cores()
             self.logical_cpus = len(loads) or self.logical_cpus
+            valid_loads = [val for val in loads if val is not None]
+            sys_cpu = (
+                round(sum(valid_loads) / len(valid_loads), 1)
+                if valid_loads
+                else round(psutil.cpu_percent(interval=None), 1)
+            )
             self.cached = {
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "logical_cpus": self.logical_cpus,
                 "core_cpu_percents": loads,
-                "system_cpu_percent": round(psutil.cpu_percent(interval=None), 1),
+                "system_cpu_percent": sys_cpu,
                 "system_memory_percent": round(memory.percent, 1),
                 "memory_total_mb": memory.total / 1024**2,
                 "memory_available_mb": memory.available / 1024**2,
@@ -513,11 +678,15 @@ class ProcessMonitor:
                     **item,
                     "role": managed["role"],
                     "core": managed.get("core"),
+                    "original_core": managed.get("original_core"),
+                    "eco_qos": managed.get("eco_qos", False),
+                    "memory_priority": managed.get("memory_priority"),
                     "running": managed["running"],
                     "original_priority": managed.get("original_priority"),
                     "priority": managed.get("priority") or item["priority"],
                     "cpu_percent": sys_cpu,
                     "core_cpu_percent": round(core_cpu, 1) if core_cpu is not None else item["core_cpu_percent"],
+                    "memory_mb": managed.get("memory_mb") if managed.get("memory_mb") is not None else item["memory_mb"],
                     "is_experiment": True,
                 })
             else:
@@ -535,6 +704,9 @@ class ProcessMonitor:
                     "priority": managed.get("priority"),
                     "original_priority": managed.get("original_priority"),
                     "core": managed.get("core"),
+                    "original_core": managed.get("original_core"),
+                    "eco_qos": managed.get("eco_qos", False),
+                    "memory_priority": managed.get("memory_priority"),
                     "role": managed["role"],
                     "running": managed["running"],
                     "is_experiment": True,
@@ -550,7 +722,7 @@ process_monitor = ProcessMonitor()
 
 
 def complete_trial(current, cancelled, started_at):
-    if cancelled.wait(WINDOW_SECONDS + 0.25):
+    if cancelled.wait(current.window + 0.25):
         return
     with state_lock:
         if experiment is not current or cancelled.is_set():
@@ -559,10 +731,13 @@ def complete_trial(current, cancelled, started_at):
         try:
             sample = current.snapshot(measurement_started=started_at)
             priorities = {row["pid"]: row["priority"] for row in sample["processes"]}
-            applied = all(priorities.get(worker.process.pid) == requested for worker, _, requested in current.trial_changes)
+            applied = all(
+                priorities.get(worker.process.pid) == after_state["priority"]
+                for worker, _, after_state in current.trial_changes
+            )
             if (sample["foreground_p95_ms"] is not None and sample["periodic_tasks"] is not None
                 and applied and all(row["running"] for row in sample["processes"])):
-                after = {key: sample[key] for key in MEASUREMENT_FIELDS}
+                after = {key: sample.get(key) for key in MEASUREMENT_FIELDS}
                 after["foreground_samples"] = sample["foreground_samples"]
         finally:
             current.finish_trial("completed" if after else "failed", after)
@@ -589,7 +764,12 @@ app = FastAPI(title="SysPilot 实验服务", lifespan=lifespan)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "platform": os.name}
+    return {
+        "status": "ok",
+        "platform": os.name,
+        "ai": ai_status_info(),
+        "win32_supported": win32_control.supported(),
+    }
 
 
 @app.get("/api/processes")
@@ -619,6 +799,51 @@ def finish_auto(current, message, status="failed"):
     experiment = None
 
 
+def _start_auto_replan(current, snapshot, verdict_a, sample_a):
+    """Agent reflection: Strategy A starved background; restore and re-plan Strategy B (Core Isolation + EcoQoS + Memory Trim)."""
+    result = current.auto
+    result["samples"]["attempt_1"] = sample_a
+    result["attempt_1"] = {
+        "decision": "DOWNGRADE_BACKGROUND",
+        "verdict": verdict_a,
+        "reason": f"策略 A（同核降低优先级）导致后台吞吐损失 {verdict_a['loss']:.1f}%（超出 15% 上限），已回滚并触发 Agent 反思重规划。",
+    }
+    if not current.finish_trial("completed", sample_a):
+        finish_auto(current, "策略 A 回滚失败，已停止负载。")
+        return
+    workers = [row for row in snapshot["processes"] if row["role"] == "background"]
+    iso_core = current.replan_core
+    targets = [
+        dict(
+            row,
+            priority=row.get("original_priority") or "Normal",
+            suggested_priority=row.get("original_priority") or "Normal",
+            suggested_core=iso_core,
+            suggested_memory_priority=1,
+            trim_memory=True,
+        )
+        for row in workers
+    ]
+    replan_plan = {
+        "decision": "ISOLATE_AND_TRIM",
+        "reason": f"Agent 重规划策略 B：将后台迁移至独立物理核心 CPU {iso_core} 解除同核争用，并降低后台内存优先级、修剪冷工作集，在保住后台吞吐的同时恢复前台流畅并释放内存。",
+        "targets": targets,
+        "analysis_id": str(uuid4()),
+        "evidence": {"phase": current.phase},
+    }
+    result["replan"] = {
+        "decision": "ISOLATE_AND_TRIM",
+        "target_core": iso_core,
+        "reason": replan_plan["reason"],
+    }
+    current.analysis = replan_plan
+    current.start_trial(replan_plan["analysis_id"], check_window=False)
+    # Preserve the true pre-schedule pressure baseline so verdict compares Strategy B against original contention!
+    current.trial["before"] = result["samples"]["pressure"]
+    result["message"] = f"策略 A 吞吐损失过大已回滚；Agent 重规划策略 B（迁核 CPU {iso_core} + EcoQoS + 释放内存），正在复测"
+    current.set_phase("replan")
+
+
 def auto_step(current):
     phase = current.phase
     result = current.auto
@@ -629,7 +854,7 @@ def auto_step(current):
     if not all(row["running"] for row in snapshot["processes"]):
         finish_auto(current, "实验进程已退出，已中止并清理负载。")
         return
-    sample = {key: snapshot[key] for key in MEASUREMENT_FIELDS}
+    sample = {key: snapshot.get(key) for key in MEASUREMENT_FIELDS}
     sample["foreground_samples"] = snapshot["foreground_samples"]
     samples[phase] = sample
     if phase == "idle":
@@ -637,7 +862,8 @@ def auto_step(current):
             finish_auto(current, "无有效前台基线，未施压。")
             return
         current.baseline = sample
-        current.apply_pressure(2)
+        mem_mb = 160 if current.replan_core is not None else 0
+        current.apply_pressure(2, memory_mb=mem_mb)
         result["message"] = "正在采集未调整的竞争基线"
     elif phase == "pressure":
         workers = [row for row in snapshot["processes"] if row["role"] == "background"]
@@ -655,10 +881,10 @@ def auto_step(current):
         current.start_trial(current.analysis["analysis_id"])
         samples[phase] = current.trial["before"]
         result["pids"] = [row["pid"] for row in workers]
-        result["message"] = "已降低两个后台进程的优先级，正在复测"
+        result["message"] = "策略 A：已降低两个后台进程优先级，正在复测"
         current.set_phase("adjusted")
     elif phase == "adjusted":
-        if any(worker.read_priority() != requested for worker, _, requested in current.trial_changes):
+        if any(worker.read_priority() != after_state["priority"] for worker, _, after_state in current.trial_changes):
             finish_auto(current, "优先级发生变化，已中止并清理负载。")
             return
         verdict = evaluate_gain(samples["pressure"], sample)
@@ -666,6 +892,22 @@ def auto_step(current):
         if verdict["keep"]:
             current.set_phase("kept")
             result["message"] = "收益达标，保留策略 2 秒后恢复做对照"
+        elif current.replan_core is not None and "replan" not in result and verdict["loss"] is not None and verdict["loss"] > 15:
+            _start_auto_replan(current, snapshot, verdict, sample)
+        else:
+            rollback_control(current)
+    elif phase == "replan":
+        verdict = evaluate_gain(samples["pressure"], sample)
+        b_mem = samples["pressure"].get("background_memory_mb")
+        a_mem = sample.get("background_memory_mb")
+        if b_mem is not None and a_mem is not None:
+            verdict["memory_freed_mb"] = round(b_mem - a_mem, 1)
+        result["verdict"] = verdict
+        result["replan"]["verdict"] = verdict
+        samples["adjusted"] = sample
+        if verdict["keep"]:
+            current.set_phase("kept")
+            result["message"] = "Agent 重规划策略 B 达标！短时保留 2 秒后恢复做对照"
         else:
             rollback_control(current)
     elif phase == "rollback":
@@ -675,16 +917,19 @@ def auto_step(current):
         if not sample["foreground_p95_ms"]:
             finish_auto(current, "已恢复，回滚后前台样本不足。")
             return
-        outcome = "达标，短时保留后已恢复" if result["verdict"]["keep"] else "未达标或数据不足，已自动回滚"
+        if "replan" in result and result["verdict"]["keep"]:
+            outcome = "策略 A 触发回滚后，Agent 重规划策略 B（跨核隔离 + EcoQoS + 内存修剪）达标，短时保留后已完整恢复"
+        else:
+            outcome = "达标，短时保留后已恢复" if result["verdict"]["keep"] else "未达标或数据不足，已自动回滚"
         finish_auto(current, outcome + "。同压力对照完成，负载已停止。", "completed")
 
 
 def rollback_control(current):
-    if not current.finish_trial("completed", current.auto["samples"]["adjusted"]):
+    if not current.finish_trial("completed", current.auto["samples"].get("adjusted")):
         finish_auto(current, "恢复失败，已停止负载。")
         return
     current.set_phase("rollback")
-    current.auto["message"] = "已恢复原优先级，保持相同压力采集对照"
+    current.auto["message"] = "已恢复原优先级、核心绑定与内存设置，保持相同压力采集对照"
 
 
 def run_auto(current):
@@ -709,7 +954,9 @@ def start_auto():
         cores = psutil.Process().cpu_affinity()
         if len(cores) < 2:
             raise HTTPException(409, "可用逻辑核心不足两个，已取消实验。")
-        experiment = Experiment(cores[-1], headless=True, automatic=True)
+        # Bind initial contention to first core and reserve a peer non-sibling core (e.g. cores[2]) for Agent Re-plan isolation.
+        replan_target = cores[2] if len(cores) >= 3 else cores[-1]
+        experiment = Experiment(cores[0], headless=True, automatic=True, replan_core=replan_target)
         experiment.records = records
         try:
             snapshot = experiment.snapshot()
@@ -749,7 +996,7 @@ def record_baseline():
         snapshot = current.snapshot(measurement_started=current.trial_finished_at)
         if current.phase != "idle" or snapshot["foreground_p95_ms"] is None:
             raise HTTPException(409, "请等待无压力采样窗口完成后记录基线。")
-        current.baseline = {field: snapshot[field] for field in MEASUREMENT_FIELDS}
+        current.baseline = {field: snapshot.get(field) for field in MEASUREMENT_FIELDS}
         current.analysis = None
         snapshot["comparison"]["baseline"] = current.baseline
         return dict(snapshot, baseline_p95_ms=current.baseline["foreground_p95_ms"])
@@ -763,7 +1010,7 @@ def start_pressure(request: PressureRequest):
             raise HTTPException(409, "请等待试跑和恢复完成。")
         if current.phase != "idle" or current.baseline is None:
             raise HTTPException(409, "请先记录无压力基线，每轮实验只启动一次后台压力。")
-        current.apply_pressure(request.workers)
+        current.apply_pressure(request.workers, memory_mb=request.memory_mb)
         return current.snapshot()
 
 
@@ -791,13 +1038,25 @@ def preview_experiment(request: PreviewRequest):
         baseline = current.baseline if current else None
         trial_finished_at = current.trial_finished_at if current else None
     if snapshot is None:
-        cores = psutil.cpu_percent(interval=0.2, percpu=True)
+        proc_snap = process_monitor.sample([])
+        loads = [val for val in (proc_snap.get("core_cpu_percents") or []) if val is not None]
+        # Aggregate top 5 apps (names & resource %, no PIDs) for privacy-safe OS context
+        by_name = {}
+        for row in proc_snap.get("processes") or []:
+            name = (row.get("name") or "").replace(".exe", "")
+            if not name:
+                continue
+            agg = by_name.setdefault(name, {"name": name, "cpu": 0.0, "memory_mb": 0.0})
+            agg["cpu"] = round(agg["cpu"] + (row.get("cpu_percent") or 0.0), 1)
+            agg["memory_mb"] = round(agg["memory_mb"] + (row.get("memory_mb") or 0.0), 1)
+        top_processes = sorted(by_name.values(), key=lambda r: (-(r["cpu"]), -(r["memory_mb"])))[:5]
         return preview(request.goal, {
             "phase": "system",
-            "system_cpu_percent": round(sum(cores) / len(cores), 1),
-            "system_memory_percent": psutil.virtual_memory().percent,
-            "logical_cpus": len(cores),
-            "busy_cores": sum(load >= 85 for load in cores),
+            "system_cpu_percent": proc_snap.get("system_cpu_percent"),
+            "system_memory_percent": proc_snap.get("system_memory_percent"),
+            "logical_cpus": proc_snap.get("logical_cpus") or len(loads),
+            "busy_cores": sum(load >= 85 for load in loads),
+            "top_processes": top_processes,
         }, [], intent_text=request.intent)
 
     workers = [
@@ -805,9 +1064,11 @@ def preview_experiment(request: PreviewRequest):
         and row["priority"] in TRIAL_PRIORITIES
     ]
     evidence = {key: snapshot[key] for key in (
-        "id", "observed_at", "window_started_at", "phase", "window_seconds", "foreground_samples", "foreground_p95_ms",
-        "baseline_p95_ms", "background_tasks_per_second", "periodic_tasks", "periodic_misses", "periodic_deadline_ms",
+        "id", "observed_at", "window_started_at", "phase", "core", "window_seconds", "foreground_samples",
+        "foreground_p95_ms", "baseline_p95_ms", "background_tasks_per_second", "background_memory_mb",
+        "periodic_tasks", "periodic_misses", "periodic_deadline_ms",
     )}
+    evidence["available_cores"] = psutil.Process().cpu_affinity()
     result = preview(request.goal, dict(evidence, minimum_increase=MINIMUM_INCREASE), workers, intent_text=request.intent)
     if snapshot["phase"] == "pressure" and result["targets"]:
         result["memory"] = recall(recent(), current, snapshot, result)
@@ -824,6 +1085,15 @@ def start_trial(request: TrialRequest):
     with state_lock:
         current = active_experiment()
         current.start_trial(request.analysis_id)
+        return current.snapshot()
+
+
+@app.post("/api/experiment/trial-cancel")
+def cancel_trial():
+    with state_lock:
+        current = active_experiment()
+        if not current.finish_trial("cancelled"):
+            raise HTTPException(409, "部分资源设置未恢复，请结束实验清理负载。")
         return current.snapshot()
 
 

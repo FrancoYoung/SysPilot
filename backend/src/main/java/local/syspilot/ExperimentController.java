@@ -33,12 +33,17 @@ class ExperimentController {
         return forward(HttpMethod.GET, "/api/health", null);
     }
 
+    @GetMapping("/processes")
+    ResponseEntity<?> processes() {
+        return forward(HttpMethod.GET, "/api/processes", null);
+    }
+
     @GetMapping("/experiment")
     ResponseEntity<?> experiment() {
         return forward(HttpMethod.GET, "/api/experiment", null);
     }
 
-    @PostMapping("/experiment/{action:auto|auto-result|start|baseline|pressure|release|preview|trial|stop}")
+    @PostMapping("/experiment/{action:auto|auto-result|start|baseline|pressure|release|preview|trial|trial-cancel|stop}")
     ResponseEntity<?> action(@PathVariable String action, @RequestBody(required = false) String body) {
         return forward(HttpMethod.POST, "/api/experiment/" + action, body == null ? "{}" : body);
     }

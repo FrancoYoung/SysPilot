@@ -11,6 +11,7 @@ import psutil
 
 
 FOREGROUND_INTERVAL = 0.04
+FOREGROUND_TARGET_MS = 18.0
 FOREGROUND_ITERATIONS = 360_000
 RESPONSE_STYLES = (
     ("流畅", (110, 231, 183)),
@@ -21,7 +22,20 @@ RESPONSE_CONFIRM_SECONDS = 1.5
 RESPONSE_TRANSITION_SECONDS = 0.3
 PERIODIC_INTERVAL = 1.0
 PERIODIC_DEADLINE = 0.12
+PERIODIC_TARGET_MS = 32.0
 PERIODIC_ITERATIONS = 420_000
+
+
+def calibrate_iterations(target_ms, fallback):
+    """Measure current core speed once so idle latency is predictable across P/E cores and CPUs."""
+    probe = 60_000
+    t0 = time.perf_counter()
+    calculate(probe)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    if elapsed_ms <= 0.1:
+        return fallback
+    estimated = int(probe * (target_ms / elapsed_ms))
+    return max(40_000, min(1_500_000, estimated))
 
 
 def response_color(level):
@@ -84,19 +98,19 @@ def calculate(iterations):
     return value
 
 
-def foreground_sample(submitted_at):
-    calculate(FOREGROUND_ITERATIONS)
+def foreground_sample(submitted_at, iterations=FOREGROUND_ITERATIONS):
+    calculate(iterations)
     completed = time.perf_counter()
     latency_ms = (completed - submitted_at) * 1000
     print(json.dumps({"time": completed, "submitted_at": submitted_at, "latency_ms": latency_ms}), flush=True)
     return latency_ms
 
 
-def run_foreground(headless, feedback=False):
+def run_foreground(headless, feedback=False, iterations=FOREGROUND_ITERATIONS):
     if headless:
         while True:
             counter = time.perf_counter()
-            foreground_sample(counter)
+            foreground_sample(counter, iterations)
             time.sleep(max(0, FOREGROUND_INTERVAL - (time.perf_counter() - counter)))
 
     import tkinter as tk
@@ -153,14 +167,21 @@ def run_foreground(headless, feedback=False):
                     displayed = visual
             if pending is None and (submitted_at is None or now - submitted_at >= FOREGROUND_INTERVAL):
                 submitted_at = now
-                pending = pool.submit(foreground_sample, now)
+                pending = pool.submit(foreground_sample, now, iterations)
             window.after(8, update_frame)
 
         update_frame()
         window.mainloop()
 
 
-def run_background():
+def run_background(memory_mb=0):
+    # Optional resident buffer simulates background cache/build memory for safe Win32 working-set scheduling.
+    _cache_buffer = None
+    if memory_mb > 0:
+        size = int(memory_mb) * 1024 * 1024
+        _cache_buffer = bytearray(size)
+        for offset in range(0, size, 4096):
+            _cache_buffer[offset] = 1
     reported = time.perf_counter()
     completions = []
     while True:
@@ -173,7 +194,7 @@ def run_background():
             completions = []
 
 
-def run_periodic(release):
+def run_periodic(release, iterations=PERIODIC_ITERATIONS):
     while True:
         delay = release - time.perf_counter()
         if delay > 0:
@@ -182,7 +203,7 @@ def run_periodic(release):
         # Record expired releases without spending CPU to catch up on old work.
         started = time.perf_counter()
         if started < deadline:
-            calculate(PERIODIC_ITERATIONS)
+            calculate(iterations)
         observed = time.perf_counter()
         missed = started >= deadline or observed > deadline
         print(json.dumps({"time": observed, "released_at": release, "missed": missed}), flush=True)
@@ -196,6 +217,7 @@ if __name__ == "__main__":
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--feedback", action="store_true")
     parser.add_argument("--deadline", type=float)
+    parser.add_argument("--memory-mb", type=int, default=0)
     args = parser.parse_args()
     if args.deadline is not None:
         def time_limit():
@@ -204,13 +226,15 @@ if __name__ == "__main__":
 
         Thread(target=time_limit, daemon=True).start()
     psutil.Process().cpu_affinity([args.core])
+    calibrated_fg = calibrate_iterations(FOREGROUND_TARGET_MS, FOREGROUND_ITERATIONS) if args.role == "foreground" else FOREGROUND_ITERATIONS
+    calibrated_periodic = calibrate_iterations(PERIODIC_TARGET_MS, PERIODIC_ITERATIONS) if args.role == "periodic" else PERIODIC_ITERATIONS
     startup = {"pid": os.getpid()}
     if args.role == "periodic":
         startup["first_release_at"] = time.perf_counter() + PERIODIC_INTERVAL
     print(json.dumps(startup), flush=True)
     if args.role == "foreground":
-        run_foreground(args.headless, args.feedback)
+        run_foreground(args.headless, args.feedback, calibrated_fg)
     elif args.role == "periodic":
-        run_periodic(startup["first_release_at"])
+        run_periodic(startup["first_release_at"], calibrated_periodic)
     else:
-        run_background()
+        run_background(args.memory_mb)

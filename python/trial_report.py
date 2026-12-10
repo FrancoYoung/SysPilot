@@ -2,6 +2,8 @@ OBJECTIVE_LABELS = {
     "foreground": "前台 P95 降低",
     "background": "后台吞吐量提高",
     "deadline": "定时任务超时率降低",
+    "balanced": "前台 P95 降低且后台吞吐稳定",
+    "memory": "后台常驻物理内存显著释放",
 }
 
 
@@ -61,6 +63,19 @@ def summarize_trial(intent, before, after):
         ))
     if objective == "deadline" and misses is None:
         checks.append(compare_trend(OBJECTIVE_LABELS[objective], miss_rate(before), miss_rate(after)))
+    if objective == "balanced":
+        checks.append(compare_trend("前台 P95 降低", before["foreground_p95_ms"], after["foreground_p95_ms"]))
+        b_tp, a_tp = before.get("background_tasks_per_second"), after.get("background_tasks_per_second")
+        if b_tp and a_tp is not None:
+            loss_pct = (b_tp - a_tp) * 100 / b_tp
+            checks.append({"label": "后台吞吐损失不超过 15%", "status": "met" if loss_pct <= 15.0 else "not_met"})
+    if objective == "memory":
+        b_mem, a_mem = before.get("background_memory_mb"), after.get("background_memory_mb")
+        if b_mem and a_mem is not None:
+            freed = b_mem - a_mem
+            checks.append({"label": "后台物理内存释放", "status": "met" if freed >= 20.0 else "not_met"})
+        else:
+            checks.append({"label": "后台物理内存释放", "status": "unknown"})
 
     statuses = {check["status"] for check in checks}
     if statuses == {"met"}:
@@ -74,6 +89,9 @@ def summarize_trial(intent, before, after):
         format_delta("前台 P95 ", before["foreground_p95_ms"], after["foreground_p95_ms"], "ms"),
         format_delta("后台吞吐量", before["background_tasks_per_second"], after["background_tasks_per_second"], "任务/秒"),
     ]
+    b_mem, a_mem = before.get("background_memory_mb"), after.get("background_memory_mb")
+    if b_mem is not None and a_mem is not None and abs(b_mem - a_mem) >= 1.0:
+        changes.append(format_delta("后台驻留内存", b_mem, a_mem, "MiB"))
     if miss_rate(before) is not None and miss_rate(after) is not None:
         changes.append(f"定时任务超时从 {before['periodic_misses']}/{before['periodic_tasks']} 变为 "
                        f"{after['periodic_misses']}/{after['periodic_tasks']}")
