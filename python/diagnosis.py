@@ -77,7 +77,7 @@ def decide(state: Diagnosis) -> Diagnosis:
                 ]
                 return {
                     "decision": "ISOLATE_AND_TRIM",
-                    "reason": f"采用多维组合策略：将后台迁移至独立核心 CPU {iso_core} 物理隔离争用，同时降低后台内存优先级并修剪冷工作集，在保住后台吞吐的同时恢复前台流畅并释放物理内存。",
+                    "reason": f"采用多维组合策略：将后台迁移至逻辑核 CPU {iso_core} 减少同核争用，同时降低后台内存优先级并修剪冷工作集，在保住后台吞吐的同时恢复前台流畅并释放物理内存。",
                     "targets": targets,
                 }
             targets = [
@@ -90,7 +90,7 @@ def decide(state: Diagnosis) -> Diagnosis:
             ]
             return {
                 "decision": "MIGRATE_BACKGROUND_CORES",
-                "reason": f"将后台工作进程迁移至独立核心 CPU {iso_core}，避免单核降优饿死后台，同时彻底消除前台争用。",
+                "reason": f"将后台工作进程迁移至逻辑核 CPU {iso_core}，减少与前台的同核争用。",
                 "targets": targets,
             }
         # Fallback on 1-core machine
@@ -226,7 +226,7 @@ def _system_observation_reason(evidence, objective):
         hint = f"当前整机 CPU {evidence.get('system_cpu_percent')}%、内存 {evidence.get('system_memory_percent')}%。"
         if top_cpu:
             hint += f"主要活跃进程：{top_cpu}。"
-        return hint + "建议通过「智能自动对照」或沙箱模拟验证跨核隔离 + EcoQoS + 内存修剪组合策略。"
+        return hint + "建议通过「智能自动对照」或沙箱模拟验证迁核 + 内存修剪组合策略。"
     hint = f"已感知本机负载（CPU {evidence.get('system_cpu_percent')}%，内存 {evidence.get('system_memory_percent')}%）。"
     if top_cpu:
         hint += f"主要活跃进程：{top_cpu}。"
@@ -261,7 +261,7 @@ def intent_candidates(evidence, workers, unmet):
     if background and iso_core is not None and "MIGRATE_BACKGROUND_CORES" not in candidates:
         candidates["MIGRATE_BACKGROUND_CORES"] = {
             "decision": "MIGRATE_BACKGROUND_CORES",
-            "reason": f"将后台工作进程迁移至独立核心 CPU {iso_core} 并开启 Windows EcoQoS，在不饿死后台的前提下保障前台流畅。",
+            "reason": f"将后台工作进程迁移至逻辑核 CPU {iso_core} 并开启 Windows EcoQoS，在不饿死后台的前提下保障前台流畅。",
             "targets": [
                 dict(worker, suggested_priority=worker["priority"], suggested_core=iso_core, suggested_eco_qos=True)
                 for worker in background

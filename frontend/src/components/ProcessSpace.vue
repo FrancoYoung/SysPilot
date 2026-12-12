@@ -94,7 +94,7 @@ const friendlyNameMap = {
 }
 
 function formatDisplayName(row) {
-  if (row.role === 'foreground') return '前台动画'
+  if (row.role === 'foreground') return '前台任务'
   if (row.role === 'periodic') return '定时任务'
   if (row.role === 'background') return groupByName.value ? '后台批处理' : `后台 #${row.pid}`
   const raw = (row.name || `PID ${row.pid}`).trim()
@@ -110,15 +110,18 @@ const proposalTargetsByPid = computed(() => {
   return map
 })
 
-const liveTrialActive = computed(() => props.trial?.status === 'running' || ['adjusted', 'replan', 'kept'].includes(props.experiment?.phase))
+const liveTrialActive = computed(() => props.trial?.execution?.status === 'active' || props.trial?.status === 'running' || ['adjusted', 'replan', 'kept'].includes(props.experiment?.phase))
 
 const activePlanBanner = computed(() => {
   if (props.experiment?.phase === 'replan' || (props.experiment?.phase === 'kept' && props.experiment?.auto?.replan)) {
     const core = props.experiment.auto?.replan?.target_core
     return {
       tone: 'live',
-      text: `Agent 策略 B 生效中：后台已隔离至 CPU ${core ?? '—'} + EcoQoS + 内存工作集修剪（可切「按内存」查看气泡收缩）`,
+      text: `Agent 策略 B 生效中：后台已隔离至 CPU ${core ?? '—'} + 内存工作集修剪（可切「按内存」查看气泡收缩）`,
     }
+  }
+  if (props.trial?.execution?.status === 'active') {
+    return { tone: 'live', text: '已验证策略持续执行中。切回「实验聚焦」可查看受管进程的变化。' }
   }
   if (liveTrialActive.value && props.trial?.actions?.length) {
     return { tone: 'live', text: 'Agent 调度策略正在实时生效并复测中，受控气泡已标出执行动作。' }
@@ -483,14 +486,6 @@ function roleStyle(role) {
       </template>
     </div>
 
-    <CoreHeatmap
-      v-if="activeSnapshot?.core_cpu_percents?.length"
-      :loads="activeSnapshot.core_cpu_percents"
-      :bound-core="experiment?.core"
-      :isolated-cores="experiment?.isolated_cores"
-      :connected="connected"
-    />
-
     <p v-if="activePlanBanner" class="plan-banner" :class="activePlanBanner.tone">
       {{ activePlanBanner.text }}
     </p>
@@ -645,6 +640,14 @@ function roleStyle(role) {
       </div>
     </div>
 
+    <CoreHeatmap
+      v-if="activeSnapshot?.core_cpu_percents?.length"
+      :loads="activeSnapshot.core_cpu_percents"
+      :bound-core="experiment?.core"
+      :isolated-cores="experiment?.isolated_cores"
+      :connected="connected"
+    />
+
     <div v-if="stablePills.length" class="ps-detail-area">
       <div class="ps-pills" role="listbox" aria-label="可见进程列表">
         <button
@@ -749,7 +752,7 @@ function roleStyle(role) {
 .search-box input { min-height: 28px; padding: 3px 10px; font-size: 12px; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; width: 180px; }
 
 .bubble-stage { display: flex; flex-direction: column; align-items: center; }
-.bubble-svg { width: 100%; max-width: 760px; height: auto; display: block; overflow: visible; }
+.bubble-svg { width: 100%; max-width: 760px; max-height: 340px; height: auto; display: block; overflow: visible; }
 .bubble-node { cursor: pointer; transition: transform 0.6s cubic-bezier(0.22, 1, 0.36, 1); outline: none; }
 .main-circle, .outer-ring { transition: r 0.5s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.25s ease; }
 .bubble-name { fill: #1e293b; font-weight: 600; pointer-events: none; user-select: none; }

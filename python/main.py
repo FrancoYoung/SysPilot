@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import psutil
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints
 
 import win32_control
@@ -222,7 +222,7 @@ class Worker:
 
 class Experiment:
     def __init__(self, core, headless, automatic=False, replan_core=None):
-        self.auto = {"samples": {}, "message": "正在采集无压力基线"} if automatic else None
+        self.auto = {"samples": {}, "frames": {}, "message": "正在采集无压力基线"} if automatic else None
         self.cancel = Event()
         self.window = 3 if automatic else WINDOW_SECONDS
         self.replan_core = replan_core
@@ -248,6 +248,7 @@ class Experiment:
         self.trial_event = None
         self.trial_changes = []
         self.trial_finished_at = None
+        self.execution_boundary = 0
 
     def set_phase(self, phase):
         self.phase = phase
@@ -278,11 +279,22 @@ class Experiment:
         self.released_pressure = pressure
         self.set_phase("recovery")
 
-    def stop(self):
+    def stop(self, *, capture=False):
         self.cancel.set()
-        self.finish_trial("cancelled")
-        for worker in [*self.background, self.periodic, self.foreground]:
-            worker.stop()
+        try:
+            # Keep every worker alive until resource restoration has been attempted.
+            self.finish_trial("cancelled")
+            if capture:
+                return self.snapshot()
+        finally:
+            for worker in [*self.background, self.periodic, self.foreground]:
+                worker.stop()
+
+    def can_apply(self):
+        t = self.trial
+        return bool(not self.auto and self.phase == "pressure" and t and t["phase"] == self.phase
+                    and t["status"] == "completed" and t.get("restored") and not self.trial_changes
+                    and (t.get("report") or {}).get("status") == "met")
 
     def start_trial(self, analysis_id, *, check_window=True):
         if self.trial_changes:
@@ -294,23 +306,7 @@ class Experiment:
         if check_window and (before["foreground_p95_ms"] is None or before["periodic_tasks"] is None
             or not all(row["running"] for row in before["processes"])):
             raise HTTPException(409, "请等待完整采样窗口后再试跑。")
-        workers = {worker.process.pid: worker for worker in [self.periodic, *self.background]}
-        changes = []
-        for target in analysis["targets"]:
-            worker = workers.get(target["pid"])
-            req_pri = target.get("suggested_priority") or target.get("priority")
-            try:
-                valid = (worker is not None and worker.process.is_running() and worker.created_at == target["created_at"]
-                         and target["priority"] in TRIAL_PRIORITIES and req_pri in TRIAL_PRIORITIES
-                         and worker.read_priority() == target["priority"])
-            except (psutil.Error, OSError):
-                valid = False
-            if not valid:
-                raise HTTPException(409, "目标进程或优先级已变化，请重新调用 Agent。")
-            changes.append((worker, target))
-        if not changes:
-            raise HTTPException(409, "当前建议无需调整进程。")
-
+        changes = self._validated_targets(analysis["targets"])
         self.trial = {
             "status": "running", "analysis_id": analysis_id, "phase": self.phase,
             "intent": analysis.get("intent"), "decision": analysis.get("decision"),
@@ -329,71 +325,14 @@ class Experiment:
                 for _, target in changes
             ],
             "before": {key: before.get(key) for key in MEASUREMENT_FIELDS},
+            "engine": analysis.get("engine"),
+            "before_processes": before["processes"],
         }
         self.trial["before"]["foreground_samples"] = before["foreground_samples"]
         self.analysis = None
         self.trial_event = Event()
         try:
-            applied = Counter()
-            for worker, target in changes:
-                previous = target["priority"]
-                requested = target.get("suggested_priority") or previous
-                prev_core = getattr(worker, "core", self.core)
-                req_core = target.get("suggested_core")
-                prev_eco = getattr(worker, "eco_qos", False)
-                req_eco = target.get("suggested_eco_qos")
-                prev_mem_pri = getattr(worker, "memory_priority", 5)
-                req_mem_pri = target.get("suggested_memory_priority")
-                trim_mem = bool(target.get("trim_memory"))
-
-                before_state = {
-                    "priority": previous,
-                    "core": prev_core,
-                    "eco_qos": prev_eco,
-                    "memory_priority": prev_mem_pri,
-                }
-                after_state = {
-                    "priority": requested,
-                    "core": req_core if req_core is not None else prev_core,
-                    "eco_qos": bool(req_eco) if req_eco is not None else prev_eco,
-                    "memory_priority": int(req_mem_pri) if req_mem_pri is not None else prev_mem_pri,
-                    "trim_memory": trim_mem,
-                }
-                self.trial_changes.append((worker, before_state, after_state))
-                if requested != previous:
-                    worker.set_priority(requested)
-                if req_core is not None and req_core != prev_core:
-                    worker.set_core(req_core)
-                if req_eco is not None and bool(req_eco) != prev_eco:
-                    worker.set_eco_qos(bool(req_eco))
-                if req_mem_pri is not None:
-                    worker.set_memory_priority(int(req_mem_pri))
-                if trim_mem:
-                    worker.trim_memory()
-
-                summary_key = (
-                    worker.role,
-                    previous,
-                    requested,
-                    prev_core if req_core is not None else None,
-                    req_core,
-                    bool(req_eco) if req_eco is not None else False,
-                    trim_mem,
-                )
-                applied[summary_key] += 1
-            self.trial["actions"] = [
-                {
-                    "role": role,
-                    "before": prev_p,
-                    "after": req_p,
-                    "before_core": prev_c,
-                    "after_core": req_c,
-                    "eco_qos": eco,
-                    "trim_memory": trim,
-                    "count": count,
-                }
-                for (role, prev_p, req_p, prev_c, req_c, eco, trim), count in applied.items()
-            ]
+            self.trial["actions"] = self._apply_changes(changes)
             if self.auto:
                 return
             Thread(target=complete_trial, args=(self, self.trial_event, time.perf_counter()), daemon=True).start()
@@ -401,12 +340,116 @@ class Experiment:
             self.finish_trial("failed")
             raise HTTPException(409, "试跑未能应用，请查看恢复状态。")
 
-    def finish_trial(self, status, after=None):
-        if not self.trial_changes:
-            return True
-        self.trial_event.set()
+    def _validated_targets(self, targets):
+        workers = {worker.process.pid: worker for worker in [self.periodic, *self.background]}
+        changes = []
+        for target in targets:
+            worker = workers.get(target["pid"])
+            req_pri = target.get("suggested_priority") or target.get("priority")
+            try:
+                valid = (worker is not None and worker.process.is_running() and worker.created_at == target["created_at"]
+                         and target["priority"] in TRIAL_PRIORITIES and req_pri in TRIAL_PRIORITIES
+                         and worker.read_priority() == target["priority"])
+            except (psutil.Error, OSError):
+                valid = False
+            if not valid:
+                raise HTTPException(409, "目标进程或优先级已变化，请重新调用 Agent。")
+            changes.append((worker, target))
+        if not changes:
+            raise HTTPException(409, "当前建议无需调整进程。")
+
+        return changes
+
+    def _apply_changes(self, changes):
+        applied = Counter()
+        for worker, target in changes:
+            previous = target["priority"]
+            requested = target.get("suggested_priority") or previous
+            prev_core = getattr(worker, "core", self.core)
+            req_core = target.get("suggested_core")
+            prev_eco = getattr(worker, "eco_qos", False)
+            req_eco = target.get("suggested_eco_qos")
+            prev_mem_pri = getattr(worker, "memory_priority", 5)
+            req_mem_pri = target.get("suggested_memory_priority")
+            trim_mem = bool(target.get("trim_memory"))
+
+            before_state = {
+                "priority": previous,
+                "core": prev_core,
+                "eco_qos": prev_eco,
+                "memory_priority": prev_mem_pri,
+            }
+            after_state = {
+                "priority": requested,
+                "core": req_core if req_core is not None else prev_core,
+                "eco_qos": bool(req_eco) if req_eco is not None else prev_eco,
+                "memory_priority": int(req_mem_pri) if req_mem_pri is not None else prev_mem_pri,
+                "trim_memory": trim_mem,
+            }
+            self.trial_changes.append((worker, before_state, after_state))
+            if requested != previous:
+                worker.set_priority(requested)
+            if req_core is not None and req_core != prev_core:
+                worker.set_core(req_core)
+            if req_eco is not None and bool(req_eco) != prev_eco:
+                worker.set_eco_qos(bool(req_eco))
+            if req_mem_pri is not None:
+                worker.set_memory_priority(int(req_mem_pri))
+            if trim_mem:
+                worker.trim_memory()
+
+            summary_key = (
+                worker.role,
+                previous,
+                requested,
+                prev_core if req_core is not None else None,
+                req_core,
+                bool(req_eco) if req_eco is not None else False,
+                trim_mem,
+            )
+            applied[summary_key] += 1
+        return [
+            {
+                "role": role,
+                "before": prev_p,
+                "after": req_p,
+                "before_core": prev_c,
+                "after_core": req_c,
+                "eco_qos": eco,
+                "trim_memory": trim,
+                "count": count,
+            }
+            for (role, prev_p, req_p, prev_c, req_c, eco, trim), count in applied.items()
+        ]
+
+    def apply_verified(self, analysis_id):
+        if not self.can_apply() or self.trial["analysis_id"] != analysis_id:
+            raise HTTPException(409, "仅能执行本轮已达标并恢复的试跑方案，请检查实验状态。")
+        # Use the server's verified plan, never accept a new PID or action from the browser.
+        changes = self._validated_targets(self.trial["targets"])
+        try:
+            if not all(w.process.is_running() for w in [self.foreground, self.periodic, *self.background]):
+                raise HTTPException(409, "实验进程已退出，请重新实验。")
+            for worker, target in changes:
+                if worker.process.cpu_affinity() != [target["core"]]:
+                    raise HTTPException(409, "核心绑定已变化，请重新分析并试跑。")
+        except (psutil.Error, OSError):
+            raise HTTPException(409, "无法确认当前进程状态，请重新实验。")
+
+        self.analysis = None
+        self.trial["execution"] = {
+            "status": "active", "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            self._apply_changes(changes)
+            # This is a user-controlled run. No trial timer or new trial report.
+            self.execution_boundary = time.perf_counter()
+        except (psutil.Error, OSError, RuntimeError, ValueError):
+            self.finish_trial("failed")
+            raise HTTPException(409, "策略执行失败，已尝试撤销变更，请检查恢复状态。")
+
+    def _restore_changes(self, targets):
         unrestored = []
-        targets = {row["pid"]: row for row in self.trial["targets"]}
         for worker, before_state, after_state in reversed(self.trial_changes):
             target = targets[worker.process.pid]
             try:
@@ -426,20 +469,38 @@ class Experiment:
                 target["readback"] = "未确认"
                 unrestored.append((worker, before_state, after_state))
         self.trial_changes = unrestored
+        return not unrestored
+
+    def finish_trial(self, status, after=None):
+        if not self.trial_changes:
+            return True
+        execution = self.trial.get("execution")
+        if execution:
+            # Keep the completed trial's report, samples and readbacks intact.
+            readbacks = {w.process.pid: {"pid": w.process.pid} for w, _, _ in self.trial_changes}
+            restored = self._restore_changes(readbacks)
+            execution.update(
+                status=("failed" if status == "failed" else "restored") if restored else "restore_failed",
+                readbacks=list(readbacks.values()), ended_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self.execution_boundary = self.trial_finished_at = time.perf_counter()
+            return restored
+        self.trial_event.set()
+        restored = self._restore_changes({row["pid"]: row for row in self.trial["targets"]})
         report = None
-        if status == "completed" and not unrestored:
+        if status == "completed" and restored:
             report = summarize_trial(self.trial["intent"], self.trial["before"], after)
-        self.trial = dict(self.trial, status=status if not unrestored else "failed", after=after,
-                          restored=not unrestored, report=report)
+        self.trial = dict(self.trial, status=status if restored else "failed", after=after,
+                          restored=restored, report=report)
         self.trial_finished_at = time.perf_counter()
         if not self.auto:
             self.trial["saved"] = archive(self)
-        return not unrestored
+        return restored
 
     def snapshot(self, measurement_started=None):
         now = time.perf_counter()
         observed_at = datetime.now(timezone.utc)
-        phase_start = max(self.phase_started, measurement_started or self.phase_started)
+        phase_start = max(self.phase_started, self.execution_boundary, measurement_started or 0)
         start = max(phase_start, now - self.window)
         ready = now - phase_start >= self.window
         workers = [self.foreground, self.periodic, *self.background]
@@ -507,6 +568,7 @@ class Experiment:
             "phase": self.phase,
             "core": self.core,
             "isolated_cores": isolated_cores,
+            "replan_core": self.replan_core,
             "window_seconds": self.window,
             "auto": self.auto,
             "window_ready": ready,
@@ -526,6 +588,7 @@ class Experiment:
             "system_memory_percent": sys_mem,
             "processes": processes,
             "trial": self.trial,
+            "can_apply": self.can_apply(),
         }
 
 
@@ -542,6 +605,10 @@ class PressureRequest(BaseModel):
 class PreviewRequest(BaseModel):
     goal: Literal["foreground", "background", "balanced", "memory"] = "foreground"
     intent: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)] | None = None
+
+
+class StopRequest(BaseModel):
+    experiment_id: str | None = None
 
 
 class TrialRequest(BaseModel):
@@ -739,6 +806,7 @@ def complete_trial(current, cancelled, started_at):
                 and applied and all(row["running"] for row in sample["processes"])):
                 after = {key: sample.get(key) for key in MEASUREMENT_FIELDS}
                 after["foreground_samples"] = sample["foreground_samples"]
+                current.trial["after_processes"] = sample["processes"]
         finally:
             current.finish_trial("completed" if after else "failed", after)
 
@@ -800,9 +868,12 @@ def finish_auto(current, message, status="failed"):
 
 
 def _start_auto_replan(current, snapshot, verdict_a, sample_a):
-    """Agent reflection: Strategy A starved background; restore and re-plan Strategy B (Core Isolation + EcoQoS + Memory Trim)."""
+    """Agent reflection: Strategy A starved background; restore and re-plan Strategy B (Core Isolation + Memory Trim)."""
     result = current.auto
-    result["samples"]["attempt_1"] = sample_a
+    # A finished, but B has no measurement yet. Never expose A as B.
+    result["samples"]["attempt_1"] = result["samples"].pop("adjusted")
+    result["frames"]["attempt_1"] = result["frames"].pop("adjusted")
+    result.pop("verdict", None)
     result["attempt_1"] = {
         "decision": "DOWNGRADE_BACKGROUND",
         "verdict": verdict_a,
@@ -826,7 +897,7 @@ def _start_auto_replan(current, snapshot, verdict_a, sample_a):
     ]
     replan_plan = {
         "decision": "ISOLATE_AND_TRIM",
-        "reason": f"Agent 重规划策略 B：将后台迁移至独立物理核心 CPU {iso_core} 解除同核争用，并降低后台内存优先级、修剪冷工作集，在保住后台吞吐的同时恢复前台流畅并释放内存。",
+        "reason": f"Agent 重规划策略 B：将后台迁移至逻辑核 CPU {iso_core} 解除同核争用，并降低后台内存优先级、修剪冷工作集，在保住后台吞吐的同时恢复前台流畅并释放内存。",
         "targets": targets,
         "analysis_id": str(uuid4()),
         "evidence": {"phase": current.phase},
@@ -840,7 +911,7 @@ def _start_auto_replan(current, snapshot, verdict_a, sample_a):
     current.start_trial(replan_plan["analysis_id"], check_window=False)
     # Preserve the true pre-schedule pressure baseline so verdict compares Strategy B against original contention!
     current.trial["before"] = result["samples"]["pressure"]
-    result["message"] = f"策略 A 吞吐损失过大已回滚；Agent 重规划策略 B（迁核 CPU {iso_core} + EcoQoS + 释放内存），正在复测"
+    result["message"] = f"策略 A 吞吐损失过大已回滚；Agent 重规划策略 B（迁核 CPU {iso_core} + 修剪工作集），正在复测"
     current.set_phase("replan")
 
 
@@ -856,7 +927,11 @@ def auto_step(current):
         return
     sample = {key: snapshot.get(key) for key in MEASUREMENT_FIELDS}
     sample["foreground_samples"] = snapshot["foreground_samples"]
-    samples[phase] = sample
+    # Capture the same managed workers at the measurement boundary, before
+    # changing priorities/affinity. UI polling can miss an entire window.
+    key = "adjusted" if phase == "replan" else phase
+    samples[key] = sample
+    result["frames"][key] = snapshot["processes"]
     if phase == "idle":
         if not sample["foreground_p95_ms"]:
             finish_auto(current, "无有效前台基线，未施压。")
@@ -880,6 +955,7 @@ def auto_step(current):
         current.analysis = dict(plan, analysis_id=str(uuid4()), evidence={"phase": phase})
         current.start_trial(current.analysis["analysis_id"])
         samples[phase] = current.trial["before"]
+        result["frames"][phase] = current.trial["before_processes"]
         result["pids"] = [row["pid"] for row in workers]
         result["message"] = "策略 A：已降低两个后台进程优先级，正在复测"
         current.set_phase("adjusted")
@@ -904,7 +980,6 @@ def auto_step(current):
             verdict["memory_freed_mb"] = round(b_mem - a_mem, 1)
         result["verdict"] = verdict
         result["replan"]["verdict"] = verdict
-        samples["adjusted"] = sample
         if verdict["keep"]:
             current.set_phase("kept")
             result["message"] = "Agent 重规划策略 B 达标！短时保留 2 秒后恢复做对照"
@@ -918,7 +993,7 @@ def auto_step(current):
             finish_auto(current, "已恢复，回滚后前台样本不足。")
             return
         if "replan" in result and result["verdict"]["keep"]:
-            outcome = "策略 A 触发回滚后，Agent 重规划策略 B（跨核隔离 + EcoQoS + 内存修剪）达标，短时保留后已完整恢复"
+            outcome = "策略 A 触发回滚后，Agent 重规划策略 B（迁核 + 内存修剪）达标，短时保留后已完整恢复"
         else:
             outcome = "达标，短时保留后已恢复" if result["verdict"]["keep"] else "未达标或数据不足，已自动回滚"
         finish_auto(current, outcome + "。同压力对照完成，负载已停止。", "completed")
@@ -1088,27 +1163,57 @@ def start_trial(request: TrialRequest):
         return current.snapshot()
 
 
+@app.post("/api/experiment/apply")
+def apply_verified(request: TrialRequest):
+    with state_lock:
+        current = active_experiment()
+        current.apply_verified(request.analysis_id)
+        return current.snapshot()
+
+
+@app.post("/api/experiment/revert")
+def revert_verified(request: TrialRequest):
+    with state_lock:
+        current = active_experiment()
+        trial = current.trial
+        if not trial or trial["analysis_id"] != request.analysis_id or not trial.get("execution"):
+            raise HTTPException(409, "执行记录已变化，请刷新当前实验。")
+        if not current.finish_trial("cancelled"):
+            raise HTTPException(409, "部分设置未恢复，请重试取消执行或结束实验。")
+        return current.snapshot()
+
+
 @app.post("/api/experiment/trial-cancel")
 def cancel_trial():
     with state_lock:
         current = active_experiment()
+        if current.trial and current.trial.get("execution"):
+            raise HTTPException(409, "试跑已结束，如需恢复请取消执行。")
         if not current.finish_trial("cancelled"):
             raise HTTPException(409, "部分资源设置未恢复，请结束实验清理负载。")
         return current.snapshot()
 
 
-@app.post("/api/experiment/stop", status_code=204)
-def stop_experiment():
+@app.post("/api/experiment/stop")
+def stop_experiment(request: StopRequest | None = None):
     global experiment
     with state_lock:
         if experiment is not None:
+            if request and request.experiment_id and request.experiment_id != experiment.id:
+                raise HTTPException(409, "实验已切换，未停止新实验。")
             if experiment.auto:
                 finish_auto(experiment, "已手动停止，未继续执行策略。", "cancelled")
-                return
-            experiment.stop()
-            if not experiment.trial:
-                archive(experiment)
-            experiment = None
+            else:
+                current = experiment
+                try:
+                    final = current.stop(capture=bool(request and request.experiment_id))
+                    if not current.trial:
+                        archive(current)
+                    if final is not None:
+                        return {"final_snapshot": final}
+                finally:
+                    experiment = None
+        return Response(status_code=204)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 <script setup>
+import { actionText, change } from '../experiment'
 import { ref, watch } from 'vue'
 
 const props = defineProps({ revision: Number, decisions: Object, priorities: Object })
@@ -11,8 +12,8 @@ const failed = ref(false)
 const loading = ref(false)
 const pageSize = 8
 const statusLabels = { completed: '完成', skipped: '未调整', observed: '仅观察', cancelled: '已停止', failed: '异常' }
-const stages = { idle: '无压力', pressure: '调整前', adjusted: '调整后', rollback: '同压力恢复后' }
-const percent = value => value == null ? '—' : value.toFixed(1) + '%'
+const stages = { idle: '无压力', pressure: '调整前', attempt_1: 'A · 降优', adjusted: '调整后', rollback: '同压力恢复后' }
+const trend = (label, n) => n == null ? label + ' —' : change(label, -n)
 const priority = value => props.priorities[value] ?? value
 let version = 0
 
@@ -70,8 +71,8 @@ watch(() => props.revision, () => load(), { immediate: true })
         <summary>
           <span>{{ new Date(row.finished).toLocaleString('zh-CN', { hour12: false }) }}</span>
           <strong>{{ row.mode === 'auto' ? '自动对照' : '手动实验' }} · {{ row.targets.length ? decisions[row.decision]?.replace('建议', '') ?? row.decision : '无调整' }}</strong>
-          <span>P95 改善 {{ percent(row.rates?.gain) }}</span>
-          <span>吞吐损失 {{ percent(row.rates?.loss) }}</span>
+          <span>{{ trend('P95 ', row.rates?.gain) }}</span>
+          <span>{{ trend('吞吐', row.rates?.loss) }}</span>
           <b :class="{ caution: row.status === 'failed' || row.verdict?.keep === false }">{{ outcome(row) }}</b>
         </summary>
         <div class="body">
@@ -79,22 +80,22 @@ watch(() => props.revision, () => load(), { immediate: true })
           <p v-if="row.intent">{{ row.intent.summary }}</p>
           <p v-if="row.diagnosis">{{ row.diagnosis.reason }}</p>
           <p>{{ row.message }} {{ row.verdict?.reason }}</p>
-          <p v-for="target in row.targets" :key="target.pid">PID {{ target.pid }} · {{ priority(target.priority) }} → {{ priority(target.suggested_priority) }} · 恢复读回 {{ priority(target.readback) ?? '—' }}</p>
+          <p v-for="target in row.targets" :key="target.pid">PID {{ target.pid }} · {{ actionText(target) || priority(target.priority) }} · 恢复读回 {{ priority(target.readback) ?? '—' }} <template v-if="target.readback_core != null"> · CPU {{ target.readback_core }}</template></p>
           <div class="table-scroll">
             <table>
-              <thead><tr><th>阶段</th><th>前台样本</th><th>P95（ms）</th><th>后台任务/秒</th><th>定时超时/到期</th></tr></thead>
+              <thead><tr><th>阶段</th><th>前台样本</th><th>P95（ms）</th><th>后台任务/秒</th><th>后台 RSS (MiB)</th><th>定时超时/到期</th></tr></thead>
               <tbody>
                 <template v-for="(label, key) in stages" :key="key">
                   <tr v-if="row.samples[key]">
-                    <th>{{ label }}</th><td>{{ row.samples[key].foreground_samples ?? '—' }}</td>
+                    <th>{{ key === 'adjusted' && row.samples.attempt_1 ? 'B · 迁核' : label }}</th><td>{{ row.samples[key].foreground_samples ?? '—' }}</td>
                     <td>{{ row.samples[key].foreground_p95_ms ?? '—' }}</td><td>{{ row.samples[key].background_tasks_per_second ?? '—' }}</td>
-                    <td>{{ row.samples[key].periodic_misses ?? '—' }} / {{ row.samples[key].periodic_tasks ?? '—' }}</td>
+                    <td>{{ row.samples[key].background_memory_mb ?? '—' }}</td><td>{{ row.samples[key].periodic_misses ?? '—' }} / {{ row.samples[key].periodic_tasks ?? '—' }}</td>
                   </tr>
                 </template>
               </tbody>
             </table>
           </div>
-          <p class="note">变化率按（调整前 − 调整后）÷ 调整前计算。负损失表示吞吐提高，缺少有效基准时显示“—”。</p>
+          <p class="note">变化相对调整前计算。P95 越低越好，吞吐越高越好。</p>
         </div>
       </details>
       <div v-if="offset || more" class="pages">

@@ -26,7 +26,7 @@ class FakeMultiDimWorker:
         self.original_core = core
         self.running = True
         self.created_at = 1
-        self.process = SimpleNamespace(pid=id(self), is_running=lambda: self.running)
+        self.process = SimpleNamespace(pid=id(self), is_running=lambda: self.running, cpu_affinity=lambda: [self.core])
         self.original_priority = self.priority = "Normal"
         self.eco_qos = False
         self.original_memory_priority = self.memory_priority = 5
@@ -144,6 +144,9 @@ class MultiDimAgentTests(unittest.TestCase):
             self.assertEqual(current.phase, "replan")
             self.assertIn("attempt_1", current.auto)
             self.assertIn("replan", current.auto)
+            self.assertNotIn("adjusted", current.auto["samples"])
+            self.assertNotIn("verdict", current.auto)
+            self.assertEqual(current.auto["frames"]["attempt_1"][-1]["priority"], "Below Normal")
             self.assertTrue(all(w.priority == "Normal" and w.core == 7 and w.trimmed and w.memory_priority == 1 for w in current.background))
 
             # 4. Strategy B succeeds (latency 22ms = 81.7% gain, throughput 29 = 3.3% loss, memory freed 280 MiB) -> kept!
@@ -164,3 +167,112 @@ class MultiDimAgentTests(unittest.TestCase):
             self.assertIsNone(main.experiment)
             self.assertEqual(main.auto_result()["status"], "completed")
             self.assertTrue(main.auto_result()["verdict"]["keep"])
+            frames = main.auto_result()["frames"]
+            self.assertEqual([frames[k][-1]["core"] for k in ("pressure", "attempt_1", "adjusted", "rollback")], [0, 0, 7, 0])
+            self.assertEqual(set(frames), set(main.auto_result()["samples"]))
+
+
+class VerifiedExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.archive = self.enterContext(patch.object(main, "archive", return_value=True))
+        self.enterContext(patch.object(main, "Worker", FakeMultiDimWorker))
+        self.thread = self.enterContext(patch.object(main, "Thread"))
+        self.addCleanup(main.stop_experiment)
+        c = self.current = main.experiment = main.Experiment(0, True)
+        c.apply_pressure(2)
+        c.snapshot = lambda **kw: dict(
+            _metrics(120, 30), processes=[w.status() for w in [c.foreground, c.periodic, *c.background]],
+            comparison={"pressure": _metrics(120, 30)}, trial=c.trial, can_apply=c.can_apply(),
+        )
+        self.request = main.TrialRequest(analysis_id="verified")
+        c.analysis = dict(
+            analysis_id="verified", evidence={"phase": "pressure"}, decision="ISOLATE_AND_TRIM",
+            intent={"objective": "balanced", "constraints": {}},
+            targets=[dict(w.status(), suggested_core=2, suggested_memory_priority=1,
+                          suggested_eco_qos=True, trim_memory=True) for w in c.background],
+        )
+        c.start_trial("verified")
+        c.finish_trial("completed", _metrics(30, 35))
+        self.assertTrue(c.can_apply())
+
+    def test_reapply_preserves_report_until_explicit_revert(self):
+        c = self.current
+        original = c.trial["report"]
+        main.apply_verified(self.request)
+        self.assertFalse(c.can_apply())
+        self.assertEqual(c.trial["execution"]["status"], "active")
+        self.assertTrue(all(w.core == 2 and w.eco_qos and w.memory_priority == 1 for w in c.background))
+        self.thread.assert_called_once()  # only the five-second trial owns a timer
+        with self.assertRaises(main.HTTPException):
+            main.apply_verified(self.request)
+        with self.assertRaises(main.HTTPException):
+            main.revert_verified(main.TrialRequest(analysis_id="stale"))
+        main.revert_verified(self.request)
+        self.assertIs(original, c.trial["report"])
+        self.assertTrue(c.can_apply())
+        self.assertTrue(all(w.running and w.core == 0 and not w.eco_qos and w.memory_priority == 5 for w in c.background))
+        self.archive.assert_called_once()
+        main.apply_verified(self.request)
+        self.assertEqual(c.trial["execution"]["status"], "active")
+
+    def test_only_passed_current_trial_with_unchanged_targets_can_execute(self):
+        c = self.current
+        for status in ("partial", "unknown", "not_met"):
+            c.trial["report"]["status"] = status
+            with self.assertRaises(main.HTTPException):
+                main.apply_verified(self.request)
+        c.trial["report"]["status"] = "met"
+        with self.assertRaises(main.HTTPException):
+            main.apply_verified(main.TrialRequest(analysis_id="stale"))
+        c.background[-1].created_at += 1
+        with self.assertRaises(main.HTTPException):
+            main.apply_verified(self.request)
+        self.assertFalse(c.trial_changes)
+        self.assertEqual(c.background[0].core, 0)
+
+    def test_stop_restores_every_target_before_first_worker_exits(self):
+        c = self.current
+        main.apply_verified(self.request)
+        with self.assertRaises(main.HTTPException):
+            main.stop_experiment(main.StopRequest(experiment_id="stale"))
+        first = c.background[0]
+        stop = first.stop
+
+        def check_then_stop():
+            self.assertTrue(all(w.core == 0 and w.memory_priority == 5 and not w.eco_qos for w in c.background))
+            stop()
+
+        first.stop = check_then_stop
+        result = main.stop_experiment(main.StopRequest(experiment_id=c.id))["final_snapshot"]
+        self.assertEqual(result["trial"]["execution"]["status"], "restored")
+        self.assertTrue(all(r["running"] for r in result["processes"]))
+        self.assertTrue(all(not w.running for w in [c.foreground, c.periodic, *c.background]))
+        self.assertIsNone(main.experiment)
+
+    def test_release_restores_before_removing_background_and_blocks_reuse(self):
+        c = self.current
+        main.apply_verified(self.request)
+        workers = list(c.background)
+        main.release_pressure()
+        self.assertEqual(c.phase, "recovery")
+        self.assertTrue(all(w.core == 0 and not w.running for w in workers))
+        self.assertTrue(c.foreground.running)
+        with self.assertRaises(main.HTTPException):
+            main.apply_verified(self.request)
+
+    def test_partial_apply_rolls_back_and_failed_restore_can_be_retried(self):
+        c = self.current
+        with patch.object(c.background[-1], "trim_memory", side_effect=RuntimeError):
+            with self.assertRaises(main.HTTPException):
+                main.apply_verified(self.request)
+        self.assertEqual(c.trial["execution"]["status"], "failed")
+        self.assertTrue(all(w.core == 0 and not w.eco_qos for w in c.background))
+        main.apply_verified(self.request)
+        with patch.object(c.background[-1], "set_core", side_effect=RuntimeError):
+            with self.assertRaises(main.HTTPException):
+                main.revert_verified(self.request)
+        self.assertFalse(c.can_apply())
+        self.assertEqual(c.trial["execution"]["status"], "restore_failed")
+        main.revert_verified(self.request)
+        self.assertTrue(c.can_apply())
+        self.assertTrue(all(w.core == 0 and not w.eco_qos for w in c.background))
