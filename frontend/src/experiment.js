@@ -41,6 +41,27 @@ export function actionText(target) {
   return parts.join(' · ')
 }
 
+export function replayToStep(key, auto) {
+  if (!key) return null
+  if (auto) {
+    return ({ idle: 0, pressure: 1, attempt_1: 3, adjusted: 4, rollback: 5 })[key] ?? null
+  }
+  return ({ before: 1, after: 4, last: 5 })[key] ?? null
+}
+
+export function stepToReplay(stepIndex, auto, trial) {
+  if (auto) {
+    const map = { 0: 'idle', 1: 'pressure', 2: 'pressure', 3: auto.samples?.attempt_1 ? 'attempt_1' : 'adjusted', 4: 'adjusted', 5: 'rollback' }
+    const key = map[stepIndex]
+    return key && auto.samples?.[key] ? key : ''
+  }
+  const map = { 0: 'before', 1: 'before', 2: 'before', 3: 'after', 4: 'after', 5: 'last' }
+  const key = map[stepIndex]
+  if (key === 'before' && trial?.before) return 'before'
+  if (key === 'after' && trial?.after) return 'after'
+  return 'last'
+}
+
 // The selected snapshot explains a past action. The six steps still show the final outcome.
 export function replayStory(key, auto, trial) {
   if (key === 'before' && trial) return ['回看 · 试跑前', '记录调整前的进程位置和优先级，作为本次试跑的对照。']
@@ -77,4 +98,84 @@ export function autoStory(auto, phase) {
   if (phase === 'kept') return [name + ' 达标', result + '短时保留后恢复。']
   return status ? ['已恢复设置，负载已停止', result + '同压力对照已完成。'] :
     ['恢复设置，保留压力', result + '正在复测恢复后的表现。']
+}
+
+export function buildMarkdownReport(record, decisions = {}) {
+  const fmt = (val, unit = '') => (val == null ? '—' : unit ? `${val} ${unit}` : String(val))
+  const misses = s => (s?.periodic_tasks ? `${s.periodic_misses} / ${s.periodic_tasks}` : '—')
+  const modeLabel = record.mode === 'auto' ? '一键自动对照（含反思重规划）' : '手动沙箱实验'
+  const decisionLabel = record.targets?.length ? (decisions[record.decision] ?? record.decision) : '无调整'
+  const finished = record.finished ? new Date(record.finished).toLocaleString('zh-CN', { hour12: false }) : new Date().toLocaleString('zh-CN', { hour12: false })
+  const lines = [
+    '# SysPilot 智能调度实验报告',
+    '',
+    `- **实验 ID**：\`${record.id ?? '—'}\``,
+    `- **实验模式**：${modeLabel}`,
+    `- **结束时间**：${finished}`,
+    `- **实验条件**：前台核 \`CPU ${record.core ?? '—'}\` · 后台 \`${record.workers ?? 0}\` 进程 · 采样窗口 \`${record.window ?? '—'}s\``,
+    `- **调度策略**：${decisionLabel}`,
+  ]
+  if (record.intent?.summary) lines.push(`- **调度目标**：${record.intent.summary}`)
+  if (record.rates?.gain != null || record.rates?.loss != null) {
+    lines.push(`- **核心收益**：${change('前台 P95 ', -(record.rates.gain ?? NaN))}，${change('后台吞吐', -(record.rates.loss ?? NaN))}`)
+  }
+  const memFreed = record.memory_freed_mb ?? record.verdict?.memory_freed_mb
+  if (memFreed != null && Math.abs(memFreed) >= 1) {
+    lines.push(`- **物理内存释放**：${memFreed > 0 ? `释放 ${memFreed.toFixed(1)} MiB` : `变化 ${Math.abs(memFreed).toFixed(1)} MiB`}`)
+  }
+  if (record.execution?.started_at) {
+    const start = new Date(record.execution.started_at).toLocaleTimeString('zh-CN', { hour12: false })
+    const end = record.execution.ended_at ? new Date(record.execution.ended_at).toLocaleTimeString('zh-CN', { hour12: false }) : '进行中'
+    const execState = ({ active: '持续执行中', restored: '已撤销并恢复', restore_failed: '恢复异常', failed: '执行失败' })[record.execution.status] ?? record.execution.status
+    lines.push(`- **持续执行记录**：${start} ~ ${end}（${execState}）`)
+  }
+  lines.push('', '## 1. 结论与依据', '')
+  if (record.diagnosis?.reason) lines.push(`- **竞争诊断**：${record.diagnosis.reason}`)
+  if (record.attempt_1?.reason) lines.push(`- **策略 A 回滚**：${record.attempt_1.reason}`)
+  if (record.replan?.reason) lines.push(`- **策略 B 重规划**：${record.replan.reason}`)
+  if (record.message) lines.push(`- **最终结论**：${record.message}`)
+  if (record.verdict?.reason) lines.push(`- **判定说明**：${record.verdict.reason}`)
+
+  lines.push('', '## 2. 分阶段实测指标对照', '', '| 阶段 | 前台样本 | 前台 P95 (ms) | 后台吞吐 (任务/秒) | 后台 RSS (MiB) | 定时超时/到期 |', '| :--- | :---: | :---: | :---: | :---: | :---: |')
+  const stageDefs = record.mode === 'auto'
+    ? [
+        ['idle', '无压力参考'],
+        ['pressure', '同核竞争'],
+        ...(record.samples?.attempt_1 ? [['attempt_1', 'A · 同核降优（已回滚）']] : []),
+        ['adjusted', record.samples?.attempt_1 ? 'B · 迁核与修剪工作集' : '调度后复测'],
+        ['rollback', '同压力回滚核验'],
+      ]
+    : [
+        ['idle', '无压力基线'],
+        ['pressure', '后台施压（调整前）'],
+        ['adjusted', '试跑验证（调整后）'],
+        ['applied', '策略持续执行中'],
+        ['recovery', '解除压力后'],
+      ]
+  for (const [key, label] of stageDefs) {
+    const s = record.samples?.[key]
+    if (!s) continue
+    lines.push(`| ${label} | ${fmt(s.foreground_samples)} | ${fmt(s.foreground_p95_ms)} | ${fmt(s.background_tasks_per_second)} | ${fmt(s.background_memory_mb)} | ${misses(s)} |`)
+  }
+
+  if (record.targets?.length) {
+    lines.push('', '## 3. 受管进程调度与 Win32 读回审计', '', '| PID | 调度动作 | 恢复读回优先级 | 恢复读回核心 |', '| :---: | :--- | :---: | :---: |')
+    for (const target of record.targets) {
+      lines.push(`| ${target.pid} | ${actionText(target) || priority(target.priority)} | ${priority(target.readback)} | ${target.readback_core != null ? `CPU ${target.readback_core}` : '—'} |`)
+    }
+  }
+  lines.push('')
+  return lines.join('\n')
+}
+
+export function downloadMarkdown(filename, content) {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }

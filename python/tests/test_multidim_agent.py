@@ -211,7 +211,8 @@ class VerifiedExecutionTests(unittest.TestCase):
         self.assertIs(original, c.trial["report"])
         self.assertTrue(c.can_apply())
         self.assertTrue(all(w.running and w.core == 0 and not w.eco_qos and w.memory_priority == 5 for w in c.background))
-        self.archive.assert_called_once()
+        # Re-archives same record_id so H2 history merges sustained execution audit metadata
+        self.assertEqual(self.archive.call_count, 2)
         main.apply_verified(self.request)
         self.assertEqual(c.trial["execution"]["status"], "active")
 
@@ -276,3 +277,14 @@ class VerifiedExecutionTests(unittest.TestCase):
         main.revert_verified(self.request)
         self.assertTrue(c.can_apply())
         self.assertTrue(all(w.core == 0 and not w.eco_qos for w in c.background))
+
+    def test_negated_kill_phrase_is_not_blocked_as_unsupported(self):
+        self.assertFalse(intent.unsupported_intent("我等会要腾讯会议共享屏幕，后台有编译任务很占CPU，帮我保住会议流畅但别把编译杀掉"))
+        self.assertFalse(intent.unsupported_intent("不要杀死后台进程，优先保障界面流畅"))
+        self.assertTrue(intent.unsupported_intent("帮我直接杀掉后台进程"))
+        parsed = intent.local_intent(
+            "我等会要腾讯会议共享屏幕，后台有编译任务很占CPU，帮我保住会议流畅但别把编译杀掉",
+            intent.extract_constraints("我等会要腾讯会议共享屏幕，后台有编译任务很占CPU，帮我保住会议流畅但别把编译杀掉"),
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["objective"], "balanced")

@@ -73,18 +73,43 @@ class ExperimentHistory {
         return db;
     }
 
+    private static final Map<String, String> KEYWORD_ALIASES = Map.ofEntries(
+        Map.entry("自动", "\"mode\":\"auto\""),
+        Map.entry("自动对照", "\"mode\":\"auto\""),
+        Map.entry("手动", "\"mode\":\"manual\""),
+        Map.entry("手动实验", "\"mode\":\"manual\""),
+        Map.entry("迁核", "isolate_and_trim"),
+        Map.entry("降优", "downgrade_background"),
+        Map.entry("内存", "trim_background_memory"),
+        Map.entry("异常", "\"status\":\"failed\""),
+        Map.entry("失败", "\"status\":\"failed\""),
+        Map.entry("回滚", "\"keep\":false"),
+        Map.entry("持续", "\"execution\":{\"status\":")
+    );
+
     @GetMapping("/api/history")
     synchronized Map<String, Object> history(@RequestParam(defaultValue = "0") int offset,
             @RequestParam(defaultValue = "12") int limit, @RequestParam(defaultValue = "") String id)
             throws IOException, SQLException {
         collect();
         limit = Math.clamp(limit, 1, 100);
+        String raw = id.trim().toLowerCase(java.util.Locale.ROOT);
+        String alias = KEYWORD_ALIASES.getOrDefault(raw, raw);
         var rows = new ArrayList<JsonNode>();
-        try (var db = open(); var query = db.prepareStatement(
-                "SELECT payload FROM experiments WHERE experiment_id LIKE ? ORDER BY finished DESC, id LIMIT ? OFFSET ?")) {
-            query.setString(1, id.trim().toLowerCase(java.util.Locale.ROOT) + "%");
-            query.setInt(2, limit + 1);
-            query.setInt(3, Math.max(0, offset));
+        String sql = raw.isEmpty()
+            ? "SELECT payload FROM experiments ORDER BY finished DESC, id LIMIT ? OFFSET ?"
+            : "SELECT payload FROM experiments WHERE LOWER(experiment_id) LIKE ? OR LOWER(payload) LIKE ? OR LOWER(payload) LIKE ? ORDER BY finished DESC, id LIMIT ? OFFSET ?";
+        try (var db = open(); var query = db.prepareStatement(sql)) {
+            if (raw.isEmpty()) {
+                query.setInt(1, limit + 1);
+                query.setInt(2, Math.max(0, offset));
+            } else {
+                query.setString(1, raw + "%");
+                query.setString(2, "%" + raw + "%");
+                query.setString(3, "%" + alias + "%");
+                query.setInt(4, limit + 1);
+                query.setInt(5, Math.max(0, offset));
+            }
             try (var results = query.executeQuery()) {
                 while (results.next()) rows.add(mapper.readTree(results.getString(1)));
             }

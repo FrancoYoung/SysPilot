@@ -20,10 +20,16 @@ def archive(current, auto=None):
         message = auto["message"]
     else:
         samples = {"idle": current.baseline, "pressure": before or current.released_pressure, "adjusted": after}
+        applied_sample = getattr(current, "applied_snapshot", None)
+        if applied_sample:
+            samples["applied"] = applied_sample
         status = trial.get("status", "observed")
         message = (trial.get("report") or {}).get("summary") or {
             "cancelled": "试跑已取消。", "failed": "试跑或恢复失败。", "observed": "仅观察，未执行试跑。",
         }.get(status, "试跑已结束。")
+    mem_freed = None
+    if before and after and before.get("background_memory_mb") is not None and after.get("background_memory_mb") is not None:
+        mem_freed = round(before["background_memory_mb"] - after["background_memory_mb"], 1)
     record = {
         "record_id": current.id if auto else trial.get("analysis_id", current.id),
         "id": current.id, "finished": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
@@ -31,6 +37,8 @@ def archive(current, auto=None):
         "workers": current.worker_count, "samples": samples, "message": message, "status": status,
         "decision": trial.get("decision", "NO_OP"), "intent": trial.get("intent"),
         "targets": trial.get("targets", []), "restored": trial.get("restored"),
+        "execution": trial.get("execution"),
+        "memory_freed_mb": mem_freed,
         "report": trial.get("report"), "phase": trial.get("phase", current.phase),
         "diagnosis": (auto or {}).get("diagnosis"),
         "verdict": (auto or {}).get("verdict"),

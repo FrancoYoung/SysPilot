@@ -45,10 +45,12 @@ const nodes = computed(() => {
         row.memory_priority !== row.original_memory_priority || row.eco_qos
       const id = identity(row)
       const label = row.role === 'background' ? '后台 ' + (live.value.filter(r => r.role === 'background').indexOf(row) + 1) : names[row.role]
+      const innerOffset = count > 1 ? 0.14 : 0.08
+      const innerSpan = 1 - innerOffset * 2
       const style = {
-        left: ((lane + (index % cols + 0.5) / inLine) * 100 / count) + '%',
+        left: ((lane + innerOffset + ((index % cols + 0.5) / inLine) * innerSpan) * 100 / count) + '%',
         top: ((line + 0.5) * 100 / lines) + '%',
-        '--diameter': 'max(54px, min(' + (scale * 116) + 'px, ' + (scale * 90 / lines) + 'cqh, ' + (scale * 88 / (count * cols)) + 'cqw))',
+        '--diameter': 'max(50px, min(' + (scale * 108) + 'px, ' + (scale * 86 / lines) + 'cqh, ' + (scale * 76 / (count * cols)) + 'cqw))',
       }
       const value = mode.value === 'cpu' ? percent(row.cpu_percent) : row.memory_mb == null ? '—' : Math.round(row.memory_mb) + ' M'
       list.push({ id, key: ghost ? 'to-' + id : id, row, ghost, plannedTarget, changed, style, label, value })
@@ -148,7 +150,7 @@ h2 { margin:0; font-size:16px }
 .lane-label strong { margin-left:auto; font-size:14px; color:#0f766e }
 .hot strong { color:#c2410c }
 .vacant,.direction { position:absolute; top:55%; left:50%; transform:translate(-50%,-50%); font-size:12px; white-space:nowrap; color:#65758d }
-.direction { font-size:22px; line-height:32px; width:32px; text-align:center; color:#5b43b6; background:#fff; border-radius:50%; box-shadow:0 2px 8px #362a7124 }
+.direction { z-index:2; pointer-events:none; font-size:18px; line-height:28px; width:28px; text-align:center; color:#5b43b6; background:#fff; border-radius:50%; box-shadow:0 2px 8px #362a7124 }
 .field { position:absolute; inset:38px 0 9px; container-type:size }
 .bubble { position:absolute; transform:translate(-50%,-50%); width:var(--diameter); height:var(--diameter); min-height:0; border-radius:50%; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:1px; padding:0; white-space:nowrap; background:var(--bg); color:var(--ink); border:1.8px solid var(--ring); font-size:12px; line-height:1.25; box-shadow:0 4px 10px #273c5b12; transition:left .65s ease,top .6s ease,width .45s,height .45s,background .3s }
 .foreground { --bg:#e1edff; --ink:#164498; --ring:#3478e1 }

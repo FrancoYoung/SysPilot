@@ -96,7 +96,7 @@ const metrics = [
         <strong>{{ measured?.[metric.key] ?? '—' }}</strong> {{ metric.unit }}
         <b v-if="delta(metric.key)">{{ delta(metric.key) }}</b>
       </div>
-      <div class="line extra">{{ review ? '' : '当前' }}后台驻留内存 <strong>{{ current?.background_memory_mb ?? '—' }} MiB</strong></div>
+      <div class="line extra">{{ review ? '' : '当前' }}后台驻留内存 <strong>{{ current?.background_memory_mb == null ? '—' : current.background_memory_mb + ' MiB' }}</strong></div>
       <div class="line extra">{{ review ? '' : '当前' }}定时超时 <strong :class="{missed:current?.periodic_misses > 0}">{{ current?.periodic_tasks ? current.periodic_misses + ' / ' + current.periodic_tasks : '—' }}</strong></div>
       <p v-if="warning" class="missed">{{ warning }}</p>
       <p v-else-if="trying">试跑结束后对比完整窗口</p>

@@ -1,13 +1,14 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 
-import { autoStory, outcome, replayStory } from '../experiment'
+import { autoStory, outcome, replayStory, replayToStep, stepToReplay } from '../experiment'
 
 const props = defineProps({
   round: Object, auto: Object, plan: Object, trial: Object,
   busy: String, error: String, connected: Boolean, finished: Boolean, replayKey: String,
   engines: Object, priorities: Object, decisions: Object,
 })
+const emit = defineEmits(['update:replayKey'])
 
 const titles = ['负载感知', '竞争诊断', '策略选择', '授权执行', '收益复测', '恢复核验']
 const selected = ref(null)
@@ -188,8 +189,9 @@ const story = computed(() => {
   if (round?.phase === 'recovery') return ['已解除压力', '后台已停止，观察前台延迟能否回到无压力水平。']
   if (plan?.clarification) return ['请补充目标', plan.clarification]
   if (plan && (!trial || plan.analysis_id !== trial.analysis_id)) {
-    if (!plan.targets.length) return [plan.evidence.phase === 'system' ? '整机观察' : '暂不调整', plan.reason]
-    return ['等待授权 · ' + plan.targets.length + ' 个进程', plan.reason]
+    const summary = plan.intent?.summary || '等待确认方案'
+    if (!plan.targets.length) return [plan.evidence.phase === 'system' ? '整机观察' : '暂不调整', summary + ' · 详细分析见左侧调度方案卡。']
+    return ['等待授权 · ' + plan.targets.length + ' 个进程', summary + ' · 详细动作与理由见左侧调度方案卡。']
   }
   const execution = trial?.execution?.status
   if (execution === 'restore_failed') return ['恢复未全部确认', round ? '请重试取消执行或结束实验。' : '负载已停止。']
@@ -215,8 +217,17 @@ const story = computed(() => {
   if (round) return ['观察无压力基线', '前台和定时任务已绑定 CPU ' + round.core + '。待基线就绪后，加入后台任务观察竞争。']
   return ['观察系统负载', '启动实验，观察后台任务如何影响前台响应，再比较降优和迁核的代价。']
 })
-const index = computed(() => selected.value ?? flow.value.focus)
+const replayFocus = computed(() => (props.finished && props.replayKey ? replayToStep(props.replayKey, props.auto) : null))
+const index = computed(() => selected.value ?? replayFocus.value ?? flow.value.focus)
 const detail = computed(() => flow.value.steps[index.value])
+
+function onSelectStep(i) {
+  selected.value = i === selected.value ? null : i
+  if (props.finished && selected.value != null) {
+    const nextReplay = stepToReplay(i, props.auto, props.trial)
+    if (nextReplay) emit('update:replayKey', nextReplay)
+  }
+}
 </script>
 
 <template>
@@ -234,10 +245,10 @@ const detail = computed(() => flow.value.steps[index.value])
     </div>
     <ol>
       <li v-for="(step, i) in flow.steps" :key="step.title" :class="step.state">
-        <button type="button" :aria-pressed="index === i" :aria-expanded="selected === i" @click="selected = i === selected ? null : i">
+        <button type="button" :aria-pressed="index === i" :aria-expanded="selected === i" @click="onSelectStep(i)">
           <span class="number">{{ step.state === 'done' ? '✓' : i + 1 }}</span>
           <strong>{{ step.title }}</strong>
-          <span>{{ step.label }}</span>
+          <span class="step-label" :title="step.label">{{ step.label }}</span>
         </button>
       </li>
     </ol>
@@ -284,8 +295,9 @@ li strong { font-size: 12.5px; color: #1e293b; }
 .story strong { color:white; font-size:19px }
 ol { margin:0; gap:5px }
 li:not(:last-child)::after { width:5px; background:#426077 }
-li button { min-height:66px; gap:3px; background:#1c374b; color:#b4cbda; font-size:11px; border-radius:8px }
-li button strong { color:#eff8ff; font-size:12px }
+li button { min-height:66px; height:66px; gap:3px; padding:6px 4px; background:#1c374b; color:#b4cbda; font-size:11px; border-radius:8px; align-content:center }
+li button strong { color:#eff8ff; font-size:12px; white-space:nowrap }
+.step-label { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 li.done button { background:#16434b; color:#99efe0 }
 li.active button,li button[aria-pressed=true] { background:#23536a; color:white; border-color:#74ccdf; box-shadow:none }
 li.warn button { background:#603d29; color:#ffe8bb }

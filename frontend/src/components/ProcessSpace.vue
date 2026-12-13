@@ -524,8 +524,11 @@ function roleStyle(role) {
       </div>
 
       <div class="ps-constraint-summary">
-        <span>
-          扫描 <strong>{{ totalAnalyzedCount }}</strong> 个系统进程，当前聚焦 <strong>{{ filteredProcesses.length }}</strong> 组（覆盖 {{ visibleRawPidCount }} 个进程，折叠 {{ hiddenRawPidCount }} 个低负载进程）
+        <span v-if="!activeSnapshot">
+          正在采样本机系统进程与核心负载，请稍候…
+        </span>
+        <span v-else>
+          扫描 <strong>{{ totalAnalyzedCount }}</strong> 个系统进程，当前展示 Top <strong>{{ filteredProcesses.length }}</strong> 组（共 {{ roleCounts.all }} 组达标，覆盖 {{ visibleRawPidCount }} 个进程）
         </span>
         <div class="quick-checks">
           <label class="check-chip">
@@ -608,9 +611,9 @@ function roleStyle(role) {
           </text>
           <g v-if="node.badge" :transform="`translate(0, ${Math.min(node.r + 2, 24)})`">
             <rect
-              x="-42"
+              :x="-Math.max(46, node.badge.length * 5.2 + 10)"
               y="-9"
-              width="84"
+              :width="Math.max(92, node.badge.length * 10.4 + 20)"
               height="18"
               rx="9"
               :fill="node.isLiveAdjusted ? '#7c3aed' : '#0f766e'"
@@ -619,6 +622,11 @@ function roleStyle(role) {
           </g>
         </g>
       </svg>
+
+      <div v-else-if="!activeSnapshot" class="bubble-empty loading-skeleton">
+        <p class="empty-title">正在初始化系统采样与核心负载…</p>
+        <p class="empty-sub">首次连接正在建立 CPU 时间片与内存基线，约 1–2 秒内自动呈现。</p>
+      </div>
 
       <div v-else class="bubble-empty">
         <p class="empty-title">当前阈值下没有匹配的活跃进程</p>

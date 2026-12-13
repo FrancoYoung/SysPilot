@@ -17,7 +17,7 @@ TERMS = {
     "deadline": re.compile(r"定时|保存|截止|超时|准时|按时"),
     "memory": re.compile(r"内存|爆内存|吃内存|占内存|释放内存|腾出内存|工作集|ram|rss|oom"),
 }
-BALANCED_HINTS = re.compile(r"兼顾|同时|两不误|别停|不要停|不停|别影响后台|不能饿死|保住后台|隔离|分核|迁核|开会|共享屏幕|打游戏|直播")
+BALANCED_HINTS = re.compile(r"兼顾|同时|两不误|别停|不要停|不停|别影响后台|不能饿死|保住后台|隔离|分核|迁核|开会|共享屏幕|打游戏|直播|别杀|不要杀|别把[^,，。]{0,10}杀")
 CONSTRAINTS = {
     "max_periodic_misses": (
         "deadline", re.compile(r"(?:最多|不超过|不能超过|≤|<=)\s*(?:超时\s*)?(\d+)\s*次"),
@@ -36,6 +36,9 @@ HARD_DEADLINE = re.compile(
 TOLERANCE = re.compile(r"可以接受|可以慢|可慢|无所谓|不用管|不要管|不重要|可以牺牲|离开工位|挂机")
 PRIORITY = re.compile(r"优先|最重要|第一位|全力")
 UNSUPPORTED = re.compile(r"杀掉|杀死|终止|强制关闭|结束进程|关闭进程|暂停进程|卸载|删除|关机|重启")
+NEGATED_UNSUPPORTED = re.compile(
+    r"(?:别|不要|不用|不能|不得|勿|不希望|避免|不要把|别把|不能把)(?:把|将|去|直接)?[^,，。;；!！?\n]{0,12}(?:杀掉|杀死|终止|强制关闭|结束进程|关闭进程|暂停进程)"
+)
 NEGATED_PRIORITY = re.compile(
     r"(?:不要|不用|不必|不需要|无需|无须|别)(?:把|让|给)?(?:前台|后台|定时任务|保存)?优先"
     r"|(?:不要|不用|不必|不需要|无需|无须|别)(?:降低|下调|调低|提高|上调|调高|调整|改变|修改)[^,。;!?]{0,12}优先级"
@@ -48,7 +51,8 @@ def normalize(text):
 
 def unsupported_intent(text):
     text = normalize(text)
-    return bool(UNSUPPORTED.search(text) or NEGATED_PRIORITY.search(text))
+    cleaned = NEGATED_UNSUPPORTED.sub(" ", text)
+    return bool(UNSUPPORTED.search(cleaned) or NEGATED_PRIORITY.search(text))
 
 
 def extract_constraints(text):

@@ -7,7 +7,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import DecisionFlow from './components/DecisionFlow.vue'
 import ExperimentHistory from './components/ExperimentHistory.vue'
 import ExperimentFocus from './components/ExperimentFocus.vue'
-import { actionText, autoStages, change, outcome, priorities as priorityLabels } from './experiment'
+import { actionText, autoStages, buildMarkdownReport, change, downloadMarkdown, outcome, priorities as priorityLabels } from './experiment'
 import ProcessSpace from './components/ProcessSpace.vue'
 
 use([LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer])
@@ -81,7 +81,7 @@ const pending = {
   stop: '正在恢复调度设置，随后停止负载…',
 }
 const agents = { deepseek: 'DeepSeek', langgraph: 'LangGraph 本地规则', rules: '本地规则' }
-const comparisonStages = { baseline: '无压力基线', pressure: '后台施压', recovery: '解除压力后' }
+const comparisonStages = { baseline: '无压力基线', pressure: '后台施压（调整前）', applied: '策略持续执行中', recovery: '解除压力后' }
 const phaseMarkers = {
   pressure: '开始施压',
   adjusted: '策略 A：降优',
@@ -220,6 +220,70 @@ function jumpToHistory(id) {
   nextTick(() => archivePanel.value?.search(id))
 }
 
+function exportCurrentReport() {
+  const auto = automatic.value
+  const last = experiment.value ?? summary.value?.last
+  const t = trial.value
+  if (!auto && !last) return
+  const record = auto
+    ? {
+        id: auto.id ?? last?.id,
+        mode: 'auto',
+        core: last?.core,
+        workers: 2,
+        window: last?.window_seconds ?? 3,
+        decision: auto.replan ? 'ISOLATE_AND_TRIM' : (auto.diagnosis?.decision ?? 'DOWNGRADE_BACKGROUND'),
+        samples: auto.samples,
+        diagnosis: auto.diagnosis,
+        attempt_1: auto.attempt_1,
+        replan: auto.replan,
+        verdict: auto.verdict,
+        rates: auto.verdict ? { gain: auto.verdict.gain, loss: auto.verdict.loss } : null,
+        memory_freed_mb: auto.verdict?.memory_freed_mb,
+        message: auto.message,
+        targets: (auto.pids ?? []).map(pid => ({
+          pid,
+          priority: 'Normal',
+          suggested_priority: auto.replan ? 'Normal' : 'Below Normal',
+          core: last?.core,
+          suggested_core: auto.replan?.target_core,
+          trim_memory: Boolean(auto.replan),
+          readback: 'Normal',
+          readback_core: last?.core,
+        })),
+      }
+    : {
+        id: last?.id,
+        mode: 'manual',
+        core: last?.core,
+        workers: last?.processes?.filter(r => r.role === 'background').length ?? pressureWorkers.value,
+        window: last?.window_seconds ?? 5,
+        decision: t?.decision ?? 'NO_OP',
+        intent: t?.intent,
+        execution: t?.execution,
+        targets: t?.targets ?? [],
+        message: t?.report?.summary ?? stageHint.value,
+        rates: (t?.before && t?.after && t.before.foreground_p95_ms && t.before.background_tasks_per_second)
+          ? {
+              gain: (t.before.foreground_p95_ms - t.after.foreground_p95_ms) * 100 / t.before.foreground_p95_ms,
+              loss: (t.before.background_tasks_per_second - t.after.background_tasks_per_second) * 100 / t.before.background_tasks_per_second,
+            }
+          : null,
+        memory_freed_mb: (t?.before?.background_memory_mb != null && t?.after?.background_memory_mb != null)
+          ? Math.round((t.before.background_memory_mb - t.after.background_memory_mb) * 10) / 10
+          : null,
+        samples: {
+          idle: comparison.value?.baseline,
+          pressure: t?.before ?? comparison.value?.pressure,
+          adjusted: t?.after,
+          applied: comparison.value?.applied,
+          recovery: comparison.value?.recovery,
+        },
+      }
+  const shortId = (record.id || 'session').slice(0, 8)
+  downloadMarkdown(`syspilot-report-${shortId}.md`, buildMarkdownReport(record, decisions))
+}
+
 async function request(path, body) {
   const response = await fetch(`/api/experiment${path}`, body === undefined ? undefined : {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -282,6 +346,7 @@ function update(snapshot, report = null) {
       comparison: {
         baseline: previous.comparison?.baseline ?? { foreground_p95_ms: previous.baseline_p95_ms },
         pressure: previous.comparison?.pressure ?? history.findLast(point => point.phase === 'pressure' && point.foreground_p95_ms != null),
+        applied: previous.comparison?.applied ?? null,
         recovery: previous.comparison?.recovery ?? history.findLast(point => point.phase === 'recovery' && point.foreground_p95_ms != null),
       },
       trial: previous.trial?.status === 'running' ? null : previous.trial,
@@ -506,7 +571,8 @@ onUnmounted(() => {
         <DecisionFlow
           :round="experiment"
           :auto="proposal || busy === 'preview' || previewError ? null : automatic"
-          :plan="proposal" :finished="Boolean(summary)" :replay-key="spaceMode === 'focus' ? replayKey : ''"
+          :plan="proposal" :finished="Boolean(summary)"
+          :replay-key="spaceMode === 'focus' ? replayKey : ''"
           :trial="trial"
           :busy="busy"
           :error="previewError || error"
@@ -514,6 +580,7 @@ onUnmounted(() => {
           :engines="agents"
           :priorities="priorityLabels"
           :decisions="decisions"
+          @update:replay-key="key => { spaceMode = 'focus'; replayKey = key }"
         />
       <!-- Left Column: Agent Scenario Control & Strategy Planning -->
       <aside class="control-col">
@@ -597,15 +664,16 @@ onUnmounted(() => {
           <form v-if="showIntent" class="intent-form" @submit.prevent="analyzeIntent">
             <label for="scheduling-intent">告诉 Agent 你的体验诉求（自然语言）</label>
             <div class="intent-entry">
-              <input
+              <textarea
                 id="scheduling-intent"
                 v-model="intentText"
-                type="text"
+                rows="2"
                 maxlength="300"
-                placeholder="例如：开会共享屏幕，后台别卡也别停"
+                placeholder="例如：开会共享屏幕，后台别把界面卡住，但也别杀后台"
                 :disabled="Boolean(busy) || trialRunning"
                 @input="clearProposal"
-              >
+                @keydown.enter.exact.prevent="analyzeIntent"
+              ></textarea>
               <button type="submit" :disabled="!canAnalyze">分析</button>
             </div>
             <div class="intent-presets" aria-label="典型场景快捷分析">
@@ -738,7 +806,12 @@ onUnmounted(() => {
           </div>
           <!-- Comparison Table -->
           <div v-if="automatic || comparison" class="comparison">
-            <h3>{{ automatic ? '阶段对照 · 相对同核竞争' : '负载对照' }}</h3>
+            <div class="comparison-head">
+              <h3>{{ automatic ? '阶段对照 · 相对同核竞争' : '负载对照' }}</h3>
+              <button v-if="summary || automatic?.status === 'completed' || trial?.after" type="button" class="secondary mini-btn" @click="exportCurrentReport">
+                导出实验报告 (.md)
+              </button>
+            </div>
             <div class="table-scroll">
               <table>
                 <thead>
@@ -762,13 +835,15 @@ onUnmounted(() => {
                   </tr>
                 </tbody>
                 <tbody v-else>
-                  <tr v-for="(label, key) in comparisonStages" :key="key">
-                    <th>{{ label }}</th>
-                    <td>{{ formatMetric(comparison[key]?.foreground_p95_ms, 'ms', '—') }}</td>
-                    <td>{{ formatMetric(comparison[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
-                    <td>{{ formatMetric(comparison[key]?.background_memory_mb, 'MiB', '—') }}</td>
-                    <td :class="{ missed: comparison[key]?.periodic_misses > 0 }">{{ formatMisses(comparison[key]) }}</td>
-                  </tr>
+                  <template v-for="(label, key) in comparisonStages" :key="key">
+                    <tr v-if="key !== 'applied' || comparison.applied" :class="{ good: key === 'applied' }">
+                      <th>{{ label }}</th>
+                      <td>{{ formatMetric(comparison[key]?.foreground_p95_ms, 'ms', '—') }}</td>
+                      <td>{{ formatMetric(comparison[key]?.background_tasks_per_second, '任务/秒', '—') }}</td>
+                      <td>{{ formatMetric(comparison[key]?.background_memory_mb, 'MiB', '—') }}</td>
+                      <td :class="{ missed: comparison[key]?.periodic_misses > 0 }">{{ formatMisses(comparison[key]) }}</td>
+                    </tr>
+                  </template>
                 </tbody>
               </table>
             </div>
@@ -917,8 +992,11 @@ button:disabled, select:disabled, input:disabled { background: #f1f5f9; color: #
 
 .intent-form { margin-top: 14px; padding-top: 12px; border-top: 1px solid #edf1f5; }
 .intent-form label { display: block; margin-bottom: 6px; font-size: 0.85rem; font-weight: 600; color: #1e293b; }
-.intent-entry { display: flex; gap: 6px; }
-.intent-entry input { flex: 1 1 auto; min-width: 0; }
+.intent-entry { display: flex; gap: 6px; align-items: stretch; }
+.intent-entry textarea { flex: 1 1 auto; min-width: 0; resize: vertical; line-height: 1.45; min-height: 52px; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 9px; font: inherit; font-size: 0.84rem; background: #fff; color: #1e293b; }
+.intent-entry textarea:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }
+.comparison-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.comparison-head h3 { margin: 0; }
 .intent-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .preset-chip { min-height: 26px; padding: 2px 10px; border-radius: 999px; border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; font-size: 12px; font-weight: 500; }
 .preset-chip:hover:enabled { border-color: #0f766e; color: #0f766e; background: #f0fdfa; }

@@ -249,6 +249,7 @@ class Experiment:
         self.trial_changes = []
         self.trial_finished_at = None
         self.execution_boundary = 0
+        self.applied_snapshot = None
 
     def set_phase(self, phase):
         self.phase = phase
@@ -484,6 +485,8 @@ class Experiment:
                 readbacks=list(readbacks.values()), ended_at=datetime.now(timezone.utc).isoformat(),
             )
             self.execution_boundary = self.trial_finished_at = time.perf_counter()
+            if not self.auto:
+                self.trial["saved"] = archive(self)
             return restored
         self.trial_event.set()
         restored = self._restore_changes({row["pid"]: row for row in self.trial["targets"]})
@@ -559,6 +562,16 @@ class Experiment:
             "periodic_misses": periodic_misses,
         }
         measurement = metrics if p95 is not None else None
+        execution_active = bool(self.trial and (self.trial.get("execution") or {}).get("status") == "active")
+        if execution_active and measurement is not None:
+            self.applied_snapshot = measurement
+        pressure_comparison = (
+            self.trial["before"]
+            if self.phase == "pressure" and self.trial and self.trial.get("before") and (
+                execution_active or self.trial.get("status") == "running" or self.trial.get("after") is not None
+            )
+            else (measurement if self.phase == "pressure" else self.released_pressure)
+        )
         sys_cpu, sys_mem = process_monitor.last_system_stats()
         return {
             "id": self.id,
@@ -581,7 +594,8 @@ class Experiment:
             "baseline_p95_ms": baseline_p95,
             "comparison": {
                 "baseline": self.baseline,
-                "pressure": measurement if self.phase == "pressure" else self.released_pressure,
+                "pressure": pressure_comparison,
+                "applied": self.applied_snapshot,
                 "recovery": measurement if self.phase == "recovery" else None,
             },
             "system_cpu_percent": sys_cpu,
@@ -819,8 +833,18 @@ def active_experiment():
     return experiment
 
 
+def _warm_process_monitor():
+    try:
+        process_monitor.sample([])
+        time.sleep(CPU_SAMPLE_MIN_SECONDS + 0.05)
+        process_monitor.sample([])
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_app):
+    Thread(target=_warm_process_monitor, daemon=True).start()
     try:
         yield
     finally:
